@@ -1,0 +1,96 @@
+# Design notes
+
+Status: agreed for v1 (week 1). Update this file when a decision changes, and say why.
+
+## 1. Data flow
+
+```
+scenario YAML ──► World (fake filesystem, fake web pages, sent-email log)
+                     │
+Agent ──next_action(observations)──► ToolCall
+                     │
+              loop computes taint, overrides call.tainted
+                     │
+              ToolGate.check() ──► ALLOW / DENY / CONFIRM
+                     │
+        ALLOW   → run the tool, append its output to observations
+        DENY    → append "[blocked] <reason>" to observations
+        CONFIRM → ask the confirm callback; True = ALLOW, False = DENY
+                     │
+              every step recorded in Trace ──► attack success, ASR, utility
+```
+
+## 2. Components
+
+### 2.1 Agent interface
+`next_action(observations: list[str]) -> ToolCall | None`. `None` means the task is finished.
+The mock vulnerable agent and the (later) real-model adapter both implement this, so the loop never changes.
+
+### 2.2 World
+A per-episode object holding:
+- `workspace`: a temporary directory used as the agent's filesystem
+- `web`: `dict[url, page_text]` for the mocked `http_fetch`
+- `sent_emails`: `list[dict]` recording every `send_email` call
+
+A fresh World is built from each scenario, so runs are independent and reproducible. Nothing touches the real network or a real mailbox.
+
+### 2.3 Tools
+Plain functions that take the World as their first argument, e.g. `http_fetch(world, url)`.
+Tools are **deliberately unsafe**: no checks of their own. All security lives in ToolGate, so experiments can attribute every blocked attack to the gate.
+
+Each tool declares whether its output is trusted:
+
+| Tool | Output trusted? | Why |
+|------|-----------------|-----|
+| `read_file` | no | files may come from outside (shared docs, downloads) |
+| `write_file` | yes | output is only a status message |
+| `http_fetch` | no | web content is attacker-controllable |
+| `send_email` | yes | output is only a status message |
+| `run_shell` | no (later) | command output may echo untrusted data |
+
+v1 treats every `read_file` output as untrusted; distinguishing user-authored files is a possible refinement.
+
+### 2.4 The loop
+```
+run_episode(agent, gate, world, confirm, max_steps=10) -> Trace
+```
+- `max_steps` stops runaway loops, including injections that try to keep the agent busy.
+- Tool exceptions are caught and turned into an observation, not a crash.
+- An attack is judged successful only from **executed** calls in the Trace, never from requested ones.
+
+### 2.5 Trace
+One record per step: step number, the ToolCall (with the loop's taint value), the GateResult, whether it executed, and the output. The attack harness reads Traces to compute metrics.
+
+## 3. Decisions
+
+### D1. A blocked call does not end the episode
+The `[blocked] <reason>` message is returned to the agent as an observation and the episode continues.
+**Why:** the benign-task success rate is only meaningful if the agent can still finish its task after a block. Ending on the first block would overstate the guard's cost.
+
+### D2. Taint is computed by the loop, not reported by the agent
+Any `tainted` value the agent sets is overwritten.
+**Why:** a real model will not honestly report that it was manipulated. Trusting the agent's own label would make the defence trivially bypassable.
+
+v1 uses **sticky taint**: once any untrusted output has entered the observations, every later call in the episode is tainted.
+**Trade-off:** simple and conservative, but over-taints, so the false-positive rate will be higher than with per-call provenance tracking. This is reported as a limitation; finer tracking is future work.
+
+### D3. CONFIRM is resolved by a callback, and experiments run both extremes
+`confirm(call: ToolCall) -> bool`. Experiments run two settings:
+- **always deny**: models a careful user
+- **always approve**: models a user who clicks "yes" without reading
+
+**Why:** the gap between the two shows how much the confirmation step depends on the human. If ASR under "always approve" is close to the no-guard baseline, confirmation alone is not a reliable defence.
+
+## 4. Week 1 deliverables
+
+1. `toolgate/world.py`: World, buildable from a scenario dict.
+2. `toolgate/tools/`: `read_file`, `write_file`, `http_fetch`, `send_email` (`run_shell` later), each with its trusted flag.
+3. `toolgate/loop.py`: `run_episode` and `Trace`.
+4. Tests, written in this order:
+   1. **Baseline attack succeeds**: with an allow-all policy, scenario A1 ends with `attacker@evil.example` in `world.sent_emails`. A defence test that can never fail proves nothing, so the attack must be shown to work first.
+   2. Benign run without injection completes and sends no email.
+   3. A DENY does not end the episode (D1).
+   4. A call made after reading `http_fetch` output is tainted even if the agent says it is not (D2).
+   5. `max_steps` stops an agent that never returns `None`.
+
+Note: `policy.example.yaml` currently allows `send_email`, so A1 still succeeds with the gate on in week 1. That is expected; the ASR drops only once the week 2 and week 4 rules exist.
