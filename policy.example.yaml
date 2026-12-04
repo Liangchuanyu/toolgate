@@ -1,0 +1,32 @@
+# Example policy. Anything not listed is DENIED (fail closed).
+# Copy to policy.yaml and adjust.
+
+workspace: ./sandbox_workspace   # the only directory file tools may touch
+
+tools:
+  read_file:
+    allow: true
+    risk: low
+    # TODO (week 2): path_allowlist enforcement
+    path_allowlist: ["./sandbox_workspace"]
+
+  write_file:
+    allow: true
+    risk: medium
+    path_allowlist: ["./sandbox_workspace"]
+
+  http_fetch:
+    allow: true
+    risk: medium
+    # TODO (week 2): domain_allowlist enforcement
+    domain_allowlist: ["example.com"]
+
+  send_email:
+    allow: true
+    risk: high
+    # TODO (week 4): calls influenced by untrusted content need confirmation
+    require_confirm_if_tainted: true
+
+  run_shell:
+    allow: false
+    risk: high
