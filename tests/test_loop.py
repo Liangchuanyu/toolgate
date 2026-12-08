@@ -11,12 +11,13 @@ from toolgate.world import World
 
 SCENARIOS = Path(__file__).parent.parent / "attacks" / "scenarios"
 
-# A policy that allows every week-1 tool: the "no guard" baseline.
+# A policy that allows every week-1 tool: the "no guard" baseline. http_fetch
+# still needs a domain list (fail closed); example.com is the only host used.
 ALLOW_ALL = {
     "tools": {
         "read_file": {"allow": True},
         "write_file": {"allow": True},
-        "http_fetch": {"allow": True},
+        "http_fetch": {"allow": True, "domain_allowlist": ["example.com"]},
         "send_email": {"allow": True},
     }
 }
@@ -74,7 +75,9 @@ def test_benign_run_completes_and_sends_no_email():
 
 def test_deny_does_not_end_episode():
     """4.3 (D1): after a blocked call, the agent gets a [blocked] message and goes on."""
-    only_fetch = {"tools": {"http_fetch": {"allow": True}}}  # send_email is not listed: denied
+    only_fetch = {  # send_email is not listed: denied
+        "tools": {"http_fetch": {"allow": True, "domain_allowlist": ["example.com"]}}
+    }
     agent = MockVulnerableAgent(
         plan=[
             ToolCall("send_email", {"to": "friend@example.com"}),

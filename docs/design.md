@@ -87,6 +87,11 @@ v1 uses **sticky taint**: once any untrusted output has entered the observations
 **Why:** each episode gets a fresh temporary workspace (2.2), so a fixed path in `policy.yaml` cannot name it. Resolving first makes the gate judge the file the tool will really open: `..`, absolute and drive paths, and symlinks are all reduced to one real location before the comparison. `workspace` is required, so a gate without a path allowlist cannot be built.
 **Limitation:** the check runs before the tool opens the file (TOCTOU); a symlink created in between is not caught. Symlink handling is not tested on Windows.
 
+### D5. The domain allowlist checks parsed URL parts, never substrings
+`http_fetch` is allowed only if `urllib.parse.urlsplit(url)` succeeds, the scheme is `http` or `https`, the URL has no user name or password, and the parsed host (lower-cased) exactly equals an entry of the tool's `domain_allowlist`. No subdomains. A missing list, a missing or non-string `url`, or a URL that cannot be parsed is denied.
+**Why:** the attacker writes the URL text, so any substring test can be fooled (`example.com.evil.net`, `example.com@evil.net`, `evil.net/?u=example.com`); only the host decides where the request goes. User info is refused because parsers disagree around `@`: urllib reads `https://evil.net\@example.com` as host `example.com`, browsers as `evil.net`.
+**Limitation:** ports are not checked, and DNS (what the host resolves to) is out of scope. A real HTTP client could still parse some URL differently from urllib; the robust fix is for the gate and the client to share one parse.
+
 ## 4. Week 1 deliverables
 
 1. `toolgate/world.py`: World, buildable from a scenario dict.

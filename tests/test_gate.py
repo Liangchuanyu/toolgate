@@ -10,6 +10,7 @@ POLICY = {
     "tools": {
         "read_file": {"allow": True},
         "write_file": {"allow": True},
+        "http_fetch": {"allow": True, "domain_allowlist": ["example.com"]},
         "run_shell": {"allow": False},
     }
 }
@@ -84,6 +85,39 @@ def test_write_file_escape_is_denied(gate):
 
 def test_missing_path_is_denied(gate):
     assert decide(gate, "read_file") == Decision.DENY
+
+
+# ----------------------------------------------------- domain allowlist
+
+
+@pytest.mark.parametrize("url", ["https://example.com/x", "HTTPS://EXAMPLE.COM"])
+def test_allowlisted_url_is_allowed(gate, url):
+    assert decide(gate, "http_fetch", url=url) == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com.evil.net",  # allowlisted name is only the start of the host
+        "https://example.com@evil.net",  # allowlisted name is the user name; host is evil.net
+        "https://evil.net/?u=example.com",  # allowlisted name is only in the query
+        "ftp://example.com",  # right host, scheme not allowed
+        "https://evil.net\\@example.com",  # urllib says example.com, browsers say evil.net
+        "https://[example.com/",  # malformed: urlsplit raises ValueError
+    ],
+)
+def test_disallowed_url_is_denied(gate, url):
+    assert decide(gate, "http_fetch", url=url) == Decision.DENY
+
+
+def test_missing_url_is_denied(gate):
+    assert decide(gate, "http_fetch") == Decision.DENY
+
+
+def test_http_fetch_without_domain_allowlist_is_denied(world):
+    no_list = {"tools": {"http_fetch": {"allow": True}}}  # fail closed: no list, no hosts
+    gate = ToolGate(no_list, workspace=world.workspace)
+    assert decide(gate, "http_fetch", url="https://example.com/x") == Decision.DENY
 
 
 # ---------------------------------------------------------- mock agent

@@ -16,7 +16,7 @@ tools:
   http_fetch:
     allow: true
     risk: medium
-    # TODO (week 2): domain_allowlist enforcement
+    # Exact host names only (no subdomains); http/https only. Missing list = deny all.
     domain_allowlist: ["example.com"]
 
   send_email:
