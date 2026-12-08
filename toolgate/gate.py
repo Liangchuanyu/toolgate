@@ -8,13 +8,15 @@ TASKS (weeks 2 and 4), in this order:
      then compare whole path components against the workspace.
   2. [done] Domain allowlist for http_fetch: parse the URL with urllib.parse,
      then compare the parsed host exactly; never use substring checks.
-  3. Audit log: append one line per decision.
+  3. [done] Audit log: append one JSON line per decision.
   4. Taint rule: if the call is tainted and the tool has
      require_confirm_if_tainted, return Decision.CONFIRM.
 """
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -29,14 +31,29 @@ ALLOWED_SCHEMES = {"http", "https"}
 
 
 class ToolGate:
-    def __init__(self, policy: dict[str, Any], workspace: str | Path):
+    def __init__(self, policy: dict[str, Any], workspace: str | Path, audit_log: str | Path):
         self.policy = policy
         self.tools: dict[str, Any] = policy.get("tools", {})
         # D4: the workspace is the path allowlist. Required, and resolved once
         # here so both sides of the comparison are in the same form.
         self.workspace = Path(workspace).resolve()
+        # D6: required too, so a gate that does not log cannot be built. It must
+        # sit outside the workspace, or the agent could wipe it with write_file.
+        # Resolve and compare exactly as for tool paths (D4).
+        self.audit_log = Path(audit_log).resolve()
+        if self.audit_log.is_relative_to(self.workspace):
+            raise ValueError(
+                f"audit log {self.audit_log} is inside the workspace {self.workspace}; "
+                "write_file could overwrite it"
+            )
 
     def check(self, call: ToolCall) -> GateResult:
+        """Decide on `call`, record the decision in the audit log, return it."""
+        result = self._decide(call)
+        self._write_audit(call, result)  # one place, so no return path can skip it
+        return result
+
+    def _decide(self, call: ToolCall) -> GateResult:
         rule = self.tools.get(call.tool)
         if rule is None:
             return GateResult(Decision.DENY, f"tool '{call.tool}' is not in the policy")
@@ -61,6 +78,25 @@ class ToolGate:
         # TODO(week 4): taint rule goes here.
 
         return GateResult(Decision.ALLOW, "allowed by policy")
+
+    def _write_audit(self, call: ToolCall, result: GateResult) -> None:
+        """Append one JSON line describing this decision to the audit log (D6)."""
+        record = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "tool": call.tool,
+            "args": call.args,
+            "tainted": call.tainted,
+            "decision": result.decision.value,
+            "reason": result.reason,
+        }
+        # json.dumps escapes newlines inside strings, and (ensure_ascii, the
+        # default) every non-ASCII character, so attacker-controlled args can
+        # never end a line early and forge a record.
+        line = json.dumps(record)
+        # Open, append, close for every decision: each line reaches the file at
+        # once, and "a" (append) never wipes what earlier gates wrote.
+        with open(self.audit_log, "a", encoding="utf-8") as log_file:
+            log_file.write(line + "\n")
 
     def _inside_workspace(self, path: str) -> bool:
         """True if `path`, taken the way the tools take it, ends up in the workspace."""

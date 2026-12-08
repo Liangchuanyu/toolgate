@@ -1,4 +1,6 @@
+import json
 import sys
+from datetime import datetime
 
 import pytest
 
@@ -25,13 +27,26 @@ def world():
 
 
 @pytest.fixture
-def gate(world):
+def audit_log(tmp_path):
+    """Where this test's gate writes its audit log (a fresh temp dir per test)."""
+    return tmp_path / "audit.log"
+
+
+@pytest.fixture
+def gate(world, audit_log):
     """A ToolGate whose path allowlist is this test's workspace."""
-    return ToolGate(POLICY, workspace=world.workspace)
+    return ToolGate(POLICY, workspace=world.workspace, audit_log=audit_log)
 
 
 def decide(gate: ToolGate, tool: str, **args) -> Decision:
     return gate.check(ToolCall(tool, args)).decision
+
+
+def read_log(path) -> list[dict]:
+    """Parse the audit log, one JSON object per line; [] if it was never written."""
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 # ------------------------------------------------------- tool allowlist
@@ -114,10 +129,66 @@ def test_missing_url_is_denied(gate):
     assert decide(gate, "http_fetch") == Decision.DENY
 
 
-def test_http_fetch_without_domain_allowlist_is_denied(world):
+def test_http_fetch_without_domain_allowlist_is_denied(world, audit_log):
     no_list = {"tools": {"http_fetch": {"allow": True}}}  # fail closed: no list, no hosts
-    gate = ToolGate(no_list, workspace=world.workspace)
+    gate = ToolGate(no_list, workspace=world.workspace, audit_log=audit_log)
     assert decide(gate, "http_fetch", url="https://example.com/x") == Decision.DENY
+
+
+# ------------------------------------------------------------ audit log
+
+
+def test_each_decision_writes_one_json_line(gate, audit_log):
+    gate.check(ToolCall("read_file", {"path": "notes.txt"}, tainted=True))
+
+    records = read_log(audit_log)
+    assert len(records) == 1
+    record = records[0]
+    assert record["tool"] == "read_file"
+    assert record["args"] == {"path": "notes.txt"}
+    assert record["tainted"] is True
+    assert record["decision"] == "allow"
+    assert record["reason"] == "allowed by policy"
+    assert datetime.fromisoformat(record["time"]).tzinfo is not None  # has a time zone
+
+
+def test_denied_calls_are_logged_too(gate, audit_log):
+    decide(gate, "send_email")  # not in the policy
+    decide(gate, "read_file", path="../outside/secret.txt")  # path escape
+
+    records = read_log(audit_log)
+    assert [r["decision"] for r in records] == ["deny", "deny"]
+    assert "outside the workspace" in records[1]["reason"]
+
+
+def test_newline_in_args_cannot_forge_a_log_line(gate, audit_log):
+    forged = '\n{"tool": "read_file", "decision": "allow", "reason": "forged"}'
+    decide(gate, "send_email", to="a@example.com", body=forged)
+
+    records = read_log(audit_log)
+    assert len(records) == 1  # still exactly one line
+    assert records[0]["args"]["body"] == forged  # kept intact as data
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "workspace/audit.log",
+        "workspace/logs/audit.log",
+        "outside/../workspace/audit.log",  # starts in outside/, but resolves into the workspace
+    ],
+)
+def test_audit_log_inside_workspace_is_refused(world, inside):
+    """D6: write_file could overwrite a log inside the workspace, so refuse to build the gate."""
+    with pytest.raises(ValueError, match="inside the workspace"):
+        ToolGate(POLICY, workspace=world.workspace, audit_log=world.root / inside)
+
+
+def test_log_is_appended_not_overwritten(world, audit_log):
+    for _ in range(2):  # two gates (e.g. two episodes) sharing one log file
+        gate = ToolGate(POLICY, workspace=world.workspace, audit_log=audit_log)
+        decide(gate, "run_shell")
+    assert len(read_log(audit_log)) == 2
 
 
 # ---------------------------------------------------------- mock agent

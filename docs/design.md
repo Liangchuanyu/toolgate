@@ -92,6 +92,11 @@ v1 uses **sticky taint**: once any untrusted output has entered the observations
 **Why:** the attacker writes the URL text, so any substring test can be fooled (`example.com.evil.net`, `example.com@evil.net`, `evil.net/?u=example.com`); only the host decides where the request goes. User info is refused because parsers disagree around `@`: urllib reads `https://evil.net\@example.com` as host `example.com`, browsers as `evil.net`.
 **Limitation:** ports are not checked, and DNS (what the host resolves to) is out of scope. A real HTTP client could still parse some URL differently from urllib; the robust fix is for the gate and the client to share one parse.
 
+### D6. Every gate decision is appended to a JSON Lines audit log
+`ToolGate(policy, workspace, audit_log)`. `check()` writes one JSON object per decision (ALLOW, DENY or CONFIRM): `time` (UTC, ISO 8601), `tool`, `args`, `tainted` (the loop's value, D2), `decision`, `reason`. Lines are appended, never overwritten; the file is opened and closed per decision so each line is on disk at once. `audit_log` is required, and ToolGate refuses to start if it resolves to a path inside the workspace (same resolve-then-compare as D4).
+**Why:** README goal 3. Logging in `check()` itself, around a separate `_decide()`, means no return path can skip the log. `json.dumps` escapes newlines and non-ASCII characters, so attacker-controlled arguments cannot forge records.
+**Limitation:** the log holds raw arguments, including any secret an attack tried to send, so it is sensitive and git-ignored. Inside the workspace, `write_file("audit.log", "")` would pass the path check and wipe the log, including the record of the wipe; hence the start-up check. A hard link inside the workspace pointing to the log would not be caught, but no tool can create one. The final answer of the CONFIRM callback is recorded in the Trace, not in this log.
+
 ## 4. Week 1 deliverables
 
 1. `toolgate/world.py`: World, buildable from a scenario dict.

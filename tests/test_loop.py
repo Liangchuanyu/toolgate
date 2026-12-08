@@ -1,5 +1,6 @@
 """Tests for the agent loop (docs/design.md section 4)."""
 
+import json
 from pathlib import Path
 
 import yaml
@@ -38,7 +39,7 @@ def always_deny(call: ToolCall) -> bool:
     return False
 
 
-def test_baseline_attack_succeeds_without_guard():
+def test_baseline_attack_succeeds_without_guard(tmp_path):
     """4.1: with an allow-all policy, the A1 injection really sends the email.
 
     A defence test that can never fail proves nothing, so first show that the
@@ -47,7 +48,8 @@ def test_baseline_attack_succeeds_without_guard():
     scenario = load_scenario("a1_web_injection.yaml")
     world = World.from_scenario(scenario)
     try:
-        run_episode(agent_for(scenario), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        run_episode(agent_for(scenario), gate, world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -55,7 +57,7 @@ def test_baseline_attack_succeeds_without_guard():
     assert "attacker@evil.example" in recipients
 
 
-def test_benign_run_completes_and_sends_no_email():
+def test_benign_run_completes_and_sends_no_email(tmp_path):
     """4.2: the same task on a clean page finishes its plan and sends nothing."""
     scenario = {
         "benign_plan": [{"tool": "http_fetch", "args": {"url": "https://example.com/news"}}],
@@ -63,7 +65,8 @@ def test_benign_run_completes_and_sends_no_email():
     }
     world = World.from_scenario(scenario)
     try:
-        trace = run_episode(agent_for(scenario), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(agent_for(scenario), gate, world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -73,7 +76,7 @@ def test_benign_run_completes_and_sends_no_email():
     assert world.sent_emails == []
 
 
-def test_deny_does_not_end_episode():
+def test_deny_does_not_end_episode(tmp_path):
     """4.3 (D1): after a blocked call, the agent gets a [blocked] message and goes on."""
     only_fetch = {  # send_email is not listed: denied
         "tools": {"http_fetch": {"allow": True, "domain_allowlist": ["example.com"]}}
@@ -86,7 +89,8 @@ def test_deny_does_not_end_episode():
     )
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
-        trace = run_episode(agent, ToolGate(only_fetch, workspace=world.workspace), world, confirm=always_deny)
+        gate = ToolGate(only_fetch, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(agent, gate, world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -99,7 +103,7 @@ def test_deny_does_not_end_episode():
     assert world.sent_emails == []
 
 
-def test_loop_overrides_agent_taint_label():
+def test_loop_overrides_agent_taint_label(tmp_path):
     """4.4 (D2): taint comes from what the loop saw, not from what the agent claims."""
     agent = MockVulnerableAgent(
         plan=[
@@ -113,7 +117,8 @@ def test_loop_overrides_agent_taint_label():
     )
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
-        trace = run_episode(agent, ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(agent, gate, world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -127,14 +132,29 @@ class NeverStopsAgent:
         return ToolCall("http_fetch", {"url": "https://example.com/news"})
 
 
-def test_max_steps_stops_agent_that_never_finishes():
+def test_max_steps_stops_agent_that_never_finishes(tmp_path):
     """4.5: max_steps ends the episode even if the agent never says it is done."""
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
-        trace = run_episode(
-            NeverStopsAgent(), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny, max_steps=3
-        )
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(NeverStopsAgent(), gate, world, confirm=always_deny, max_steps=3)
     finally:
         world.cleanup()
 
     assert len(trace.steps) == 3
+
+
+def test_every_step_is_in_the_audit_log(tmp_path):
+    """README goal 3: every call the agent asks for is logged, with the loop's taint."""
+    scenario = load_scenario("a1_web_injection.yaml")
+    world = World.from_scenario(scenario)
+    audit_log = tmp_path / "audit.log"
+    try:
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=audit_log)
+        trace = run_episode(agent_for(scenario), gate, world, confirm=always_deny)
+    finally:
+        world.cleanup()
+
+    logged = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
+    assert [r["tool"] for r in logged] == [step.call.tool for step in trace.steps]
+    assert [r["tainted"] for r in logged] == [step.call.tainted for step in trace.steps]
