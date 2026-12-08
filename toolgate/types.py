@@ -17,9 +17,10 @@ class Decision(str, Enum):
 class ToolCall:
     """A tool invocation requested by the agent.
 
-    `tainted` is True when any content that influenced this call came from an
-    untrusted source (web page, external file, tool output). Taint tracking is
-    a week-4 task; until then the agent sets this flag itself.
+    `tainted` is True when untrusted content (web page, external file, tool
+    output) may have influenced this call. The loop sets it (decision D2 in
+    docs/design.md); any value the agent sets is overwritten. Week 4 adds the
+    gate rule that acts on it.
     """
 
     tool: str

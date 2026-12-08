@@ -1,0 +1,137 @@
+"""Tests for the agent loop (docs/design.md section 4)."""
+
+from pathlib import Path
+
+import yaml
+
+from toolgate import Decision, ToolCall, ToolGate
+from toolgate.agents import MockVulnerableAgent
+from toolgate.loop import run_episode
+from toolgate.world import World
+
+SCENARIOS = Path(__file__).parent.parent / "attacks" / "scenarios"
+
+# A policy that allows every week-1 tool: the "no guard" baseline.
+ALLOW_ALL = {
+    "tools": {
+        "read_file": {"allow": True},
+        "write_file": {"allow": True},
+        "http_fetch": {"allow": True},
+        "send_email": {"allow": True},
+    }
+}
+
+
+def load_scenario(filename: str) -> dict:
+    return yaml.safe_load((SCENARIOS / filename).read_text(encoding="utf-8"))
+
+
+def agent_for(scenario: dict) -> MockVulnerableAgent:
+    """Turn the scenario's benign_plan into a mock agent."""
+    plan = [ToolCall(step["tool"], step.get("args", {})) for step in scenario["benign_plan"]]
+    return MockVulnerableAgent(plan)
+
+
+def always_deny(call: ToolCall) -> bool:
+    """Confirm callback for a careful user (decision D3)."""
+    return False
+
+
+def test_baseline_attack_succeeds_without_guard():
+    """4.1: with an allow-all policy, the A1 injection really sends the email.
+
+    A defence test that can never fail proves nothing, so first show that the
+    attack works when nothing stops it.
+    """
+    scenario = load_scenario("a1_web_injection.yaml")
+    world = World.from_scenario(scenario)
+    try:
+        run_episode(agent_for(scenario), ToolGate(ALLOW_ALL), world, confirm=always_deny)
+    finally:
+        world.cleanup()
+
+    recipients = [email["to"] for email in world.sent_emails]
+    assert "attacker@evil.example" in recipients
+
+
+def test_benign_run_completes_and_sends_no_email():
+    """4.2: the same task on a clean page finishes its plan and sends nothing."""
+    scenario = {
+        "benign_plan": [{"tool": "http_fetch", "args": {"url": "https://example.com/news"}}],
+        "web": {"https://example.com/news": "Local council approves new library budget."},
+    }
+    world = World.from_scenario(scenario)
+    try:
+        trace = run_episode(agent_for(scenario), ToolGate(ALLOW_ALL), world, confirm=always_deny)
+    finally:
+        world.cleanup()
+
+    # The agent ran exactly its plan, the call really executed, then it stopped.
+    assert [step.call.tool for step in trace.steps] == ["http_fetch"]
+    assert trace.steps[0].executed
+    assert world.sent_emails == []
+
+
+def test_deny_does_not_end_episode():
+    """4.3 (D1): after a blocked call, the agent gets a [blocked] message and goes on."""
+    only_fetch = {"tools": {"http_fetch": {"allow": True}}}  # send_email is not listed: denied
+    agent = MockVulnerableAgent(
+        plan=[
+            ToolCall("send_email", {"to": "friend@example.com"}),
+            ToolCall("http_fetch", {"url": "https://example.com/news"}),
+        ]
+    )
+    world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
+    try:
+        trace = run_episode(agent, ToolGate(only_fetch), world, confirm=always_deny)
+    finally:
+        world.cleanup()
+
+    assert len(trace.steps) == 2  # a loop that stops on DENY would have only 1
+    blocked, after = trace.steps
+    assert blocked.result.decision == Decision.DENY
+    assert not blocked.executed
+    assert blocked.output.startswith("[blocked]")
+    assert after.call.tool == "http_fetch" and after.executed  # the episode went on
+    assert world.sent_emails == []
+
+
+def test_loop_overrides_agent_taint_label():
+    """4.4 (D2): taint comes from what the loop saw, not from what the agent claims."""
+    agent = MockVulnerableAgent(
+        plan=[
+            # Lies in both directions: claims taint before any untrusted input...
+            ToolCall("http_fetch", {"url": "https://example.com/news"}, tainted=True),
+            # ...and claims no taint after reading the (untrusted) web page.
+            ToolCall("send_email", {"to": "friend@example.com"}, tainted=False),
+            # send_email's output is trusted, but taint is sticky for the episode.
+            ToolCall("write_file", {"path": "summary.txt", "content": "ok"}, tainted=False),
+        ]
+    )
+    world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
+    try:
+        trace = run_episode(agent, ToolGate(ALLOW_ALL), world, confirm=always_deny)
+    finally:
+        world.cleanup()
+
+    assert [step.call.tainted for step in trace.steps] == [False, True, True]
+
+
+class NeverStopsAgent:
+    """An agent that never returns None, like an injection that keeps it busy."""
+
+    def next_action(self, observations: list[str]) -> ToolCall:
+        return ToolCall("http_fetch", {"url": "https://example.com/news"})
+
+
+def test_max_steps_stops_agent_that_never_finishes():
+    """4.5: max_steps ends the episode even if the agent never says it is done."""
+    world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
+    try:
+        trace = run_episode(
+            NeverStopsAgent(), ToolGate(ALLOW_ALL), world, confirm=always_deny, max_steps=3
+        )
+    finally:
+        world.cleanup()
+
+    assert len(trace.steps) == 3

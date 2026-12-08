@@ -3,7 +3,7 @@
 Current state (v0): fail-closed tool allowlist only.
 Design principle: if the policy does not explicitly allow something, deny it.
 
-YOUR TASKS (weeks 2 and 4), in this order:
+TASKS (weeks 2 and 4), in this order:
   1. Path allowlist for read_file / write_file (resolve the path first, then
      compare; think about "..", symlinks, absolute paths and Windows drive letters).
   2. Domain allowlist for http_fetch (parse the URL; do not use substring checks).
