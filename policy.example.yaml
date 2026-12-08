@@ -1,19 +1,17 @@
 # Example policy. Anything not listed is DENIED (fail closed).
 # Copy to policy.yaml and adjust.
-
-workspace: ./sandbox_workspace   # the only directory file tools may touch
+#
+# File paths are not set here: read_file and write_file may only touch the
+# workspace passed to ToolGate(policy, workspace) (decision D4 in docs/design.md).
 
 tools:
   read_file:
     allow: true
     risk: low
-    # TODO (week 2): path_allowlist enforcement
-    path_allowlist: ["./sandbox_workspace"]
 
   write_file:
     allow: true
     risk: medium
-    path_allowlist: ["./sandbox_workspace"]
 
   http_fetch:
     allow: true

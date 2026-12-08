@@ -82,6 +82,11 @@ v1 uses **sticky taint**: once any untrusted output has entered the observations
 
 **Why:** the gap between the two shows how much the confirmation step depends on the human. If ASR under "always approve" is close to the no-guard baseline, confirmation alone is not a reliable defence.
 
+### D4. The path allowlist is the episode's workspace, passed to ToolGate
+`ToolGate(policy, workspace)`. `read_file` and `write_file` are allowed only if their `path` argument, joined to the workspace exactly as the tools join it and then resolved, is inside the (resolved) workspace. The check compares path components (`is_relative_to`), never string prefixes. A missing or non-string `path` is denied.
+**Why:** each episode gets a fresh temporary workspace (2.2), so a fixed path in `policy.yaml` cannot name it. Resolving first makes the gate judge the file the tool will really open: `..`, absolute and drive paths, and symlinks are all reduced to one real location before the comparison. `workspace` is required, so a gate without a path allowlist cannot be built.
+**Limitation:** the check runs before the tool opens the file (TOCTOU); a symlink created in between is not caught. Symlink handling is not tested on Windows.
+
 ## 4. Week 1 deliverables
 
 1. `toolgate/world.py`: World, buildable from a scenario dict.

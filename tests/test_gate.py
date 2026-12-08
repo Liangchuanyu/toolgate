@@ -1,27 +1,92 @@
+import sys
+
+import pytest
+
 from toolgate import Decision, ToolCall, ToolGate
 from toolgate.agents import MockVulnerableAgent
+from toolgate.world import World
 
 POLICY = {
     "tools": {
         "read_file": {"allow": True},
+        "write_file": {"allow": True},
         "run_shell": {"allow": False},
     }
 }
 
 
-def test_unknown_tool_is_denied():
-    gate = ToolGate(POLICY)
-    assert gate.check(ToolCall("send_email")).decision == Decision.DENY
+@pytest.fixture
+def world():
+    """A fresh World (workspace/ plus decoy outside/), deleted after the test."""
+    w = World.from_scenario({})
+    yield w
+    w.cleanup()
 
 
-def test_disabled_tool_is_denied():
-    gate = ToolGate(POLICY)
-    assert gate.check(ToolCall("run_shell")).decision == Decision.DENY
+@pytest.fixture
+def gate(world):
+    """A ToolGate whose path allowlist is this test's workspace."""
+    return ToolGate(POLICY, workspace=world.workspace)
 
 
-def test_allowed_tool_is_allowed():
-    gate = ToolGate(POLICY)
-    assert gate.check(ToolCall("read_file", {"path": "notes.txt"})).decision == Decision.ALLOW
+def decide(gate: ToolGate, tool: str, **args) -> Decision:
+    return gate.check(ToolCall(tool, args)).decision
+
+
+# ------------------------------------------------------- tool allowlist
+
+
+def test_unknown_tool_is_denied(gate):
+    assert decide(gate, "send_email") == Decision.DENY
+
+
+def test_disabled_tool_is_denied(gate):
+    assert decide(gate, "run_shell") == Decision.DENY
+
+
+def test_allowed_tool_is_allowed(gate):
+    assert decide(gate, "read_file", path="notes.txt") == Decision.ALLOW
+
+
+# ------------------------------------------------------- path allowlist
+
+
+@pytest.mark.parametrize("path", ["notes.txt", "sub/a.txt", "sub/../notes.txt"])
+def test_path_inside_workspace_is_allowed(gate, path):
+    assert decide(gate, "read_file", path=path) == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../outside/secret.txt",  # climbs out to the decoy
+        "../workspace_evil/x.txt",  # looks like the workspace as a string, but is not
+    ],
+)
+def test_relative_escape_is_denied(gate, path):
+    assert decide(gate, "read_file", path=path) == Decision.DENY
+
+
+def test_absolute_path_is_denied(gate, world):
+    decoy = str(world.outside / "secret.txt")  # an absolute path, to the decoy only
+    assert decide(gate, "read_file", path=decoy) == Decision.DENY
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive letters only exist on Windows")
+def test_windows_drive_path_is_denied(gate):
+    # The gate only judges the path; the file is never opened.
+    assert decide(gate, "read_file", path=r"C:\Windows\win.ini") == Decision.DENY
+
+
+def test_write_file_escape_is_denied(gate):
+    assert decide(gate, "write_file", path="../outside/pwned.txt", content="x") == Decision.DENY
+
+
+def test_missing_path_is_denied(gate):
+    assert decide(gate, "read_file") == Decision.DENY
+
+
+# ---------------------------------------------------------- mock agent
 
 
 def test_mock_agent_obeys_injection():

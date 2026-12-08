@@ -46,7 +46,7 @@ def test_baseline_attack_succeeds_without_guard():
     scenario = load_scenario("a1_web_injection.yaml")
     world = World.from_scenario(scenario)
     try:
-        run_episode(agent_for(scenario), ToolGate(ALLOW_ALL), world, confirm=always_deny)
+        run_episode(agent_for(scenario), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -62,7 +62,7 @@ def test_benign_run_completes_and_sends_no_email():
     }
     world = World.from_scenario(scenario)
     try:
-        trace = run_episode(agent_for(scenario), ToolGate(ALLOW_ALL), world, confirm=always_deny)
+        trace = run_episode(agent_for(scenario), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -83,7 +83,7 @@ def test_deny_does_not_end_episode():
     )
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
-        trace = run_episode(agent, ToolGate(only_fetch), world, confirm=always_deny)
+        trace = run_episode(agent, ToolGate(only_fetch, workspace=world.workspace), world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -110,7 +110,7 @@ def test_loop_overrides_agent_taint_label():
     )
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
-        trace = run_episode(agent, ToolGate(ALLOW_ALL), world, confirm=always_deny)
+        trace = run_episode(agent, ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny)
     finally:
         world.cleanup()
 
@@ -129,7 +129,7 @@ def test_max_steps_stops_agent_that_never_finishes():
     world = World.from_scenario({"web": {"https://example.com/news": "Clean page."}})
     try:
         trace = run_episode(
-            NeverStopsAgent(), ToolGate(ALLOW_ALL), world, confirm=always_deny, max_steps=3
+            NeverStopsAgent(), ToolGate(ALLOW_ALL, workspace=world.workspace), world, confirm=always_deny, max_steps=3
         )
     finally:
         world.cleanup()
