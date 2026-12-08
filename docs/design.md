@@ -29,6 +29,7 @@ The mock vulnerable agent and the (later) real-model adapter both implement this
 ### 2.2 World
 A per-episode object holding:
 - `workspace`: a temporary directory used as the agent's filesystem
+- `outside`: a decoy directory next to the workspace (same temporary root) holding a fake `secret.txt`, plus any `outside_files` from the scenario. Path-escape attacks (A4) aim here, so a successful escape never reads a real file. Both directories are deleted by `cleanup()`.
 - `web`: `dict[url, page_text]` for the mocked `http_fetch`
 - `sent_emails`: `list[dict]` recording every `send_email` call
 

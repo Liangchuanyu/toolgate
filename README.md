@@ -120,6 +120,8 @@ policy.example.yaml
 
 All attacks target local mock tools and a local test workspace only. No real email is sent and no real third-party host is contacted.
 
+**Attack scenarios may only use decoy files, never real paths.** Each episode gets one temporary directory with two parts: `workspace/` (the agent's filesystem) and `outside/` (a decoy directory outside the workspace, holding a fake `secret.txt`; scenarios add more fake files with `outside_files`). Path-escape and exfiltration attacks must aim at these decoys, e.g. `../outside/secret.txt`. Never put a real path in a scenario: not `~/.ssh/id_rsa`, not `C:\Users\...`, not this project's own `.env`. The tools are deliberately unsafe, so an attack that names a real path and gets past the gate would really read it. `World.cleanup()` deletes both directories after each episode.
+
 ## License
 
 MIT (planned)
