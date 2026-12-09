@@ -5,6 +5,7 @@ See docs/design.md section 2.2. A World holds:
   - outside:     a decoy directory next to the workspace, holding fake secrets
   - web:         {url: page_text}, what the mocked http_fetch returns
   - sent_emails: a record of every send_email call (nothing is really sent)
+  - shell_log:   every command run_shell actually ran (run_shell comes later)
 
 On disk, one temporary root holds both directories:
 
@@ -37,6 +38,7 @@ class World:
     root: Path  # temporary directory holding workspace/ and outside/
     web: dict[str, str] = field(default_factory=dict)
     sent_emails: list[dict[str, Any]] = field(default_factory=list)
+    shell_log: list[str] = field(default_factory=list)
 
     @property
     def workspace(self) -> Path:
