@@ -22,7 +22,8 @@ tools:
   send_email:
     allow: true
     risk: high
-    # TODO (week 4): calls influenced by untrusted content need confirmation
+    # D8: a tainted call (one made after the agent read untrusted content)
+    # returns CONFIRM, and the user decides. Untainted calls run without asking.
     require_confirm_if_tainted: true
 
   run_shell:

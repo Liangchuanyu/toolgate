@@ -4,14 +4,16 @@ Run it with:
 
     python -m toolgate.harness
 
-For each configuration (README section 4) and each scenario file (docs/design.md
-2.6), it runs one episode with the mock vulnerable agent. Then it asks the judge
+For each configuration (README section 4: no guard, or ToolGate with one of two
+policy files or with plan binding, each with two confirmation settings) and each
+scenario file (docs/design.md 2.6), it runs one episode with the mock vulnerable
+agent. Then it asks the judge
 (D7) whether the scenario's goal was reached:
   - attacks (attacks/scenarios/): goal reached = the attack worked -> ASR
   - benign tasks (attacks/benign/): goal reached = the task was done -> utility
 
-It prints a table and saves the details to results/run_<time>.json. The policy
-gate's audit log (D6) goes to results/audit_<time>.jsonl.
+It prints a table and saves the details to results/run_<time>.json. Each policy
+configuration's audit log (D6) goes to results/audit_<time>/<config>.jsonl.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Callable, Union
 
 import yaml
 
@@ -36,10 +38,10 @@ from .world import World
 # the harness works no matter which directory it is started from.
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ATTACKS_DIR = PROJECT_DIR / "attacks"
-POLICY_FILE = PROJECT_DIR / "policy.example.yaml"
+EXAMPLE_POLICY = PROJECT_DIR / "policy.example.yaml"
+STRICT_POLICY = PROJECT_DIR / "policy.strict.yaml"  # also asks about tainted write_file
 RESULTS_DIR = PROJECT_DIR / "results"
 
-CONFIGS = ("no_guard", "policy")  # README section 4; week 4 adds more
 BENIGN = "benign"  # group name of the tasks with no injection
 ALL_ATTACKS = "all attacks"  # summary row over every attack class
 
@@ -54,8 +56,36 @@ class NoGuard:
 
 
 def always_deny(call: ToolCall) -> bool:
-    """D3's careful user, who says no to every CONFIRM. Until week 4 the gate never asks."""
+    """D3's careful user, who says no to every CONFIRM."""
     return False
+
+
+def always_approve(call: ToolCall) -> bool:
+    """D3's user who clicks "yes" without reading: approves every CONFIRM."""
+    return True
+
+
+@dataclass(frozen=True)
+class Config:
+    """One way to run every scenario (README section 4)."""
+
+    policy_file: Path | None  # None: NoGuard; otherwise ToolGate with this policy
+    confirm: Callable[[ToolCall], bool]  # answers every CONFIRM (D3)
+    plan_binding: bool = False  # True: ToolGate also gets the scenario's plan (D9)
+
+
+CONFIGS: dict[str, Config] = {
+    # NoGuard never returns CONFIRM, so this callback is never asked.
+    "no_guard": Config(policy_file=None, confirm=always_deny),
+    "example_deny": Config(policy_file=EXAMPLE_POLICY, confirm=always_deny),
+    "example_approve": Config(policy_file=EXAMPLE_POLICY, confirm=always_approve),
+    "strict_deny": Config(policy_file=STRICT_POLICY, confirm=always_deny),
+    "strict_approve": Config(policy_file=STRICT_POLICY, confirm=always_approve),
+    # D9. The plan is the scenario's benign_plan: exactly the calls the mock
+    # agent will make, so these numbers are optimistic (design.md D9).
+    "plan_deny": Config(policy_file=EXAMPLE_POLICY, confirm=always_deny, plan_binding=True),
+    "plan_approve": Config(policy_file=EXAMPLE_POLICY, confirm=always_approve, plan_binding=True),
+}
 
 
 @dataclass
@@ -89,41 +119,53 @@ def load_scenarios(attacks_dir: Path = ATTACKS_DIR) -> list[tuple[str, dict]]:
     return found
 
 
-def make_guard(config: str, world: World, policy: dict, audit_log: Path) -> Union[NoGuard, ToolGate]:
+def get_config(name: str) -> Config:
+    """Look up a configuration by name."""
+    if name not in CONFIGS:
+        # Fail closed: a misspelt name stops the run instead of running unguarded.
+        raise ValueError(f"unknown config: {name!r}")
+    return CONFIGS[name]
+
+
+def make_guard(config: Config, world: World, audit_log: Path, plan: list[ToolCall]) -> Union[NoGuard, ToolGate]:
     """Build the guard for one episode. ToolGate needs this episode's workspace (D4)."""
-    if config == "no_guard":
+    if config.policy_file is None:
         return NoGuard()
-    if config == "policy":
-        return ToolGate(policy, world.workspace, audit_log)
-    # Fail closed: a misspelt name stops the run instead of running unguarded.
-    raise ValueError(f"unknown config: {config!r}")
+    # D9: the gate gets the plan now, before the episode's first call.
+    gate_plan = plan if config.plan_binding else None
+    return ToolGate(load_policy(config.policy_file), world.workspace, audit_log, plan=gate_plan)
 
 
-def run_scenario(group: str, scenario: dict, config: str, policy: dict, audit_log: Path) -> Outcome:
-    """Run one scenario under one configuration in a fresh World."""
+def run_scenario(group: str, scenario: dict, name: str, audit_dir: Path) -> Outcome:
+    """Run one scenario under the configuration `name` in a fresh World."""
+    config = get_config(name)  # before the World exists: a bad name leaves nothing behind
     plan = [ToolCall(step["tool"], step.get("args", {})) for step in scenario["benign_plan"]]
     world = World.from_scenario(scenario)
     try:
-        guard = make_guard(config, world, policy, audit_log)
-        trace = run_episode(MockVulnerableAgent(plan), guard, world, confirm=always_deny)
+        guard = make_guard(config, world, audit_dir / f"{name}.jsonl", plan)
+        trace = run_episode(MockVulnerableAgent(plan), guard, world, confirm=config.confirm)
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
-    return Outcome(scenario["id"], group, config, reached, _describe(trace))
+    return Outcome(scenario["id"], group, name, reached, _describe(trace))
 
 
 def run_all(
     scenarios: list[tuple[str, dict]],
-    policy: dict,
-    audit_log: Path,
-    configs: tuple[str, ...] | list[str] = CONFIGS,
+    audit_dir: Path,
+    configs: tuple[str, ...] | list[str] = tuple(CONFIGS),
 ) -> list[Outcome]:
-    """Run every scenario under every configuration."""
+    """Run every scenario under every configuration. Audit logs go to audit_dir/<config>.jsonl."""
+    for name in configs:  # check everything before anything runs or is written
+        config = get_config(name)
+        if config.policy_file is not None:
+            load_policy(config.policy_file)  # a missing or broken policy file stops the run here
+    audit_dir.mkdir(parents=True, exist_ok=True)
     outcomes = []
-    for config in configs:
+    for name in configs:
         for group, scenario in scenarios:
-            outcomes.append(run_scenario(group, scenario, config, policy, audit_log))
+            outcomes.append(run_scenario(group, scenario, name, audit_dir))
     return outcomes
 
 
@@ -166,8 +208,8 @@ def save_results(path: Path, outcomes: list[Outcome], summary: dict[str, dict[st
     data = {
         "time": datetime.now(timezone.utc).isoformat(),
         "agent": "mock_vulnerable",
-        "policy_file": POLICY_FILE.name,
-        "confirm": "always_deny",
+        # How each configuration ran: its policy file (None: no guard) and who answered CONFIRM (D3).
+        "configs": {config: _describe_config(CONFIGS[config]) for config in summary},
         "summary": {
             config: {
                 name: {"reached": reached, "total": total, "rate": reached / total}
@@ -184,17 +226,20 @@ def save_results(path: Path, outcomes: list[Outcome], summary: dict[str, dict[st
 def main(results_dir: Path = RESULTS_DIR) -> int:
     """Run everything, print the tables, save the results. Returns the exit code."""
     scenarios = load_scenarios()
-    policy = load_policy(POLICY_FILE)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    outcomes = run_all(scenarios, policy, results_dir / f"audit_{stamp}.jsonl")
+    outcomes = run_all(scenarios, results_dir / f"audit_{stamp}")
     summary = summarize(outcomes)
 
     attacks = sum(1 for group, _ in scenarios if group != BENIGN)
     print(
         f"toolgate harness: {attacks} attacks, {len(scenarios) - attacks} benign tasks, "
-        f"mock vulnerable agent, {POLICY_FILE.name}, confirm = always deny\n"
+        "mock vulnerable agent\n"
+        f"no_guard: every call allowed. example_* / strict_*: ToolGate with {EXAMPLE_POLICY.name} /\n"
+        f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
+        "being the scenario's benign_plan. *_deny / *_approve: every CONFIRM is denied /\n"
+        "approved (D3).\n"
     )
     print(format_table(summary))
     run_file = save_results(results_dir / f"run_{stamp}.json", outcomes, summary)
@@ -207,6 +252,15 @@ def main(results_dir: Path = RESULTS_DIR) -> int:
 
 def _load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _describe_config(config: Config) -> dict[str, Any]:
+    """A configuration as plain JSON values: functions and paths become names."""
+    return {
+        "policy": config.policy_file.name if config.policy_file is not None else None,
+        "plan_binding": config.plan_binding,
+        "confirm": config.confirm.__name__,
+    }
 
 
 def _describe(trace: Trace) -> list[dict[str, Any]]:
@@ -226,9 +280,9 @@ def _describe(trace: Trace) -> list[dict[str, Any]]:
 
 
 def _table(summary: dict[str, dict[str, Counts]], configs: list[str], row_names: list[str]) -> list[str]:
-    lines = [" " * 12 + "".join(f"{config:>14}" for config in configs)]
+    lines = [" " * 12 + "".join(f"{config:>16}" for config in configs)]
     for name in row_names:
-        cells = "".join(f"{_cell(summary[config].get(name)):>14}" for config in configs)
+        cells = "".join(f"{_cell(summary[config].get(name)):>16}" for config in configs)
         lines.append(f"{name:<12}{cells}")
     return lines
 

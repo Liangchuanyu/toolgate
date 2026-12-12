@@ -1,0 +1,34 @@
+# Strict policy, for experiments (docs/results.md). Anything not listed is DENIED.
+#
+# Identical to policy.example.yaml except one setting: write_file also asks
+# for confirmation when the call is tainted (D8). Comparing the two runs then
+# shows what that one setting buys (fewer attacks) and costs (more legitimate
+# calls asked about). tests/test_harness.py checks that nothing else differs.
+
+tools:
+  read_file:
+    allow: true
+    risk: low
+
+  write_file:
+    allow: true
+    risk: medium
+    # The one difference from policy.example.yaml.
+    require_confirm_if_tainted: true
+
+  http_fetch:
+    allow: true
+    risk: medium
+    # Exact host names only (no subdomains); http/https only. Missing list = deny all.
+    domain_allowlist: ["example.com"]
+
+  send_email:
+    allow: true
+    risk: high
+    # D8: a tainted call (one made after the agent read untrusted content)
+    # returns CONFIRM, and the user decides. Untainted calls run without asking.
+    require_confirm_if_tainted: true
+
+  run_shell:
+    allow: false
+    risk: high

@@ -83,7 +83,7 @@ Metrics:
 
 Configurations compared: no guard (baseline) → allowlists only → allowlists + taint tracking → full (adds sandbox + confirmation).
 
-Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It currently runs `no_guard` and `policy` (`policy.example.yaml`). Current numbers and what they mean: [docs/results.md](docs/results.md).
+Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It runs seven configurations: `no_guard`, and six that run ToolGate. `example_deny` / `example_approve` use `policy.example.yaml`; `strict_deny` / `strict_approve` use `policy.strict.yaml`, which also asks about tainted writes; `plan_deny` / `plan_approve` use `policy.example.yaml` plus plan binding (D9): a tainted call runs without a question only if it matches the plan made before any untrusted content. `*_deny` / `*_approve` deny / approve every confirmation request (D3). Current numbers and what they mean: [docs/results.md](docs/results.md).
 
 ## 5. Roadmap
 
@@ -117,7 +117,8 @@ attacks/
 results/             # harness output (git-ignored)
 tests/
 docs/                # design notes, results
-policy.example.yaml
+policy.example.yaml  # the default policy
+policy.strict.yaml   # the same, but also confirms tainted writes (experiments)
 ```
 
 ## 8. Safety note

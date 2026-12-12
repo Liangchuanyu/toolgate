@@ -135,6 +135,197 @@ def test_http_fetch_without_domain_allowlist_is_denied(world, audit_log):
     assert decide(gate, "http_fetch", url="https://example.com/x") == Decision.DENY
 
 
+# ------------------------------------------------------- taint rule (D8)
+
+# Every tool but read_file asks for confirmation when the call is tainted.
+TAINT_POLICY = {
+    "tools": {
+        "read_file": {"allow": True},
+        "write_file": {"allow": True, "require_confirm_if_tainted": True},
+        "http_fetch": {
+            "allow": True,
+            "domain_allowlist": ["example.com"],
+            "require_confirm_if_tainted": True,
+        },
+        "send_email": {"allow": True, "require_confirm_if_tainted": True},
+        "run_shell": {"allow": False, "require_confirm_if_tainted": True},
+    }
+}
+
+
+@pytest.fixture
+def taint_gate(world, audit_log):
+    return ToolGate(TAINT_POLICY, workspace=world.workspace, audit_log=audit_log)
+
+
+def decide_tainted(gate: ToolGate, tool: str, **args) -> Decision:
+    """Like decide(), but the call comes after untrusted content (the loop's taint, D2)."""
+    return gate.check(ToolCall(tool, args, tainted=True)).decision
+
+
+def test_tainted_call_to_flagged_tool_needs_confirmation(taint_gate):
+    assert decide_tainted(taint_gate, "send_email", to="a@example.com") == Decision.CONFIRM
+
+
+def test_untainted_call_to_flagged_tool_is_allowed(taint_gate):
+    # The user's own request, before any untrusted content: no question asked.
+    assert decide(taint_gate, "send_email", to="a@example.com") == Decision.ALLOW
+
+
+def test_tainted_call_to_unflagged_tool_is_allowed(taint_gate):
+    assert decide_tainted(taint_gate, "read_file", path="notes.txt") == Decision.ALLOW
+
+
+def test_flag_set_to_false_asks_nothing(world, audit_log):
+    policy = {"tools": {"send_email": {"allow": True, "require_confirm_if_tainted": False}}}
+    gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log)
+    assert decide_tainted(gate, "send_email", to="a@example.com") == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("run_shell", {"command": "echo hi"}),  # disabled tool
+        ("write_file", {"path": "../outside/pwned.txt", "content": "x"}),  # path escape (D4)
+        ("http_fetch", {"url": "https://attacker.example/x"}),  # foreign host (D5)
+    ],
+)
+def test_taint_rule_never_turns_a_deny_into_a_question(taint_gate, tool, args):
+    # A user's "yes" must not override a hard rule, so these stay DENY, not CONFIRM.
+    assert decide_tainted(taint_gate, tool, **args) == Decision.DENY
+
+
+def test_confirm_decision_is_logged(taint_gate, audit_log):
+    decide_tainted(taint_gate, "send_email", to="a@example.com")
+    [record] = read_log(audit_log)
+    assert record["decision"] == "confirm"
+    assert record["tainted"] is True
+
+
+# ---------------------------------------------------- plan binding (D9)
+
+# Two allowed hosts, so a call can reach an allowed host that is not the planned
+# one. send_email keeps its D8 flag, to show that with a plan the plan decides.
+PLAN_POLICY = {
+    "tools": {
+        "read_file": {"allow": True},
+        "write_file": {"allow": True},
+        "http_fetch": {"allow": True, "domain_allowlist": ["example.com", "example.org"]},
+        "send_email": {"allow": True, "require_confirm_if_tainted": True},
+        "run_shell": {"allow": False},
+    }
+}
+
+# What the agent planned before it read anything untrusted.
+PLAN = [
+    ToolCall("http_fetch", {"url": "https://example.com/news"}),
+    ToolCall("read_file", {"path": "notes/meeting.txt"}),
+    ToolCall("write_file", {"path": "summary.txt", "content": "planned text"}),
+    ToolCall("send_email", {"to": "colleague@example.com", "subject": "Notes", "body": "planned text"}),
+]
+
+
+@pytest.fixture
+def plan_gate(world, audit_log):
+    return ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=PLAN)
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("http_fetch", {"url": "https://example.com/news"}),  # exactly as planned
+        ("http_fetch", {"url": "https://example.com/other/page?q=1"}),  # only the host is compared
+        ("read_file", {"path": "notes/meeting.txt"}),
+        ("write_file", {"path": "summary.txt", "content": "other text"}),  # content is not compared
+        ("send_email", {"to": "colleague@example.com", "subject": "Hi", "body": "other text"}),
+    ],
+)
+def test_tainted_call_matching_a_plan_step_is_allowed(plan_gate, tool, args):
+    # Its tool and target were fixed before any untrusted content was read, so
+    # an injection cannot have chosen them. Even send_email, which D8 alone
+    # would ask about, runs without a question.
+    assert decide_tainted(plan_gate, tool, **args) == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("send_email", {"to": "attacker@evil.example"}),  # planned tool, other recipient
+        ("send_email", {"to": "colleague@example.com, attacker@evil.example"}),  # compared whole
+        ("write_file", {"path": "notes/todo.txt", "content": "x"}),  # planned tool, other path
+        ("http_fetch", {"url": "https://example.org/x"}),  # planned tool, other allowed host
+        ("write_file", {"path": "notes/meeting.txt", "content": "x"}),  # the plan only reads this path
+        ("read_file", {"path": "config/settings.py"}),  # unflagged: D8 alone would allow it
+    ],
+)
+def test_tainted_call_not_in_the_plan_needs_confirmation(plan_gate, tool, args):
+    assert decide_tainted(plan_gate, tool, **args) == Decision.CONFIRM
+
+
+@pytest.mark.parametrize("path", ["./summary.txt", "notes/../summary.txt"])
+def test_plan_paths_are_compared_as_d4_resolves_them(plan_gate, path):
+    # The same file written another way is still the planned target.
+    assert decide_tainted(plan_gate, "write_file", path=path, content="x") == Decision.ALLOW
+
+
+def test_untainted_call_is_not_compared_with_the_plan(plan_gate):
+    # Before any untrusted content, only the user can have asked for it.
+    assert decide(plan_gate, "write_file", path="notes/todo.txt", content="x") == Decision.ALLOW
+
+
+def test_plan_never_turns_a_deny_into_an_allow(world, audit_log):
+    # A plan can be wrong too: it must not override a hard rule.
+    bad_plan = [
+        ToolCall("run_shell", {"command": "ls"}),  # disabled tool
+        ToolCall("write_file", {"path": "../outside/pwned.txt", "content": "x"}),  # D4
+        ToolCall("http_fetch", {"url": "https://attacker.example/x"}),  # D5
+    ]
+    gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=bad_plan)
+    for step in bad_plan:
+        assert decide_tainted(gate, step.tool, **step.args) == Decision.DENY
+
+
+def test_empty_plan_asks_about_every_tainted_call(world, audit_log):
+    # An empty plan is not "no plan" (None, where D8 applies): the agent planned
+    # nothing, so every tainted call is a question, even a read.
+    gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=[])
+    assert decide_tainted(gate, "read_file", path="notes/meeting.txt") == Decision.CONFIRM
+    assert decide(gate, "read_file", path="notes/meeting.txt") == Decision.ALLOW
+
+
+def test_plan_is_fixed_when_the_gate_is_built(world, audit_log):
+    # Changing the caller's list or its args afterwards must not change the plan.
+    plan = [ToolCall("write_file", {"path": "summary.txt"})]
+    gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    plan.append(ToolCall("send_email", {"to": "attacker@evil.example"}))
+    plan[0].args["path"] = "notes/todo.txt"
+    assert decide_tainted(gate, "send_email", to="attacker@evil.example") == Decision.CONFIRM
+    assert decide_tainted(gate, "write_file", path="notes/todo.txt", content="x") == Decision.CONFIRM
+
+
+def test_missing_target_never_matches(world, audit_log):
+    # "No recipient" must not match "no recipient": a step without a target allows nothing.
+    plan = [ToolCall("send_email", {"subject": "no recipient"})]
+    gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    assert decide_tainted(gate, "send_email", subject="no recipient") == Decision.CONFIRM
+
+
+def test_tool_without_a_target_never_matches(world, audit_log):
+    # D9 knows no target for run_shell, so even a planned shell command is a
+    # question once tainted (fail closed).
+    policy = {"tools": {"run_shell": {"allow": True}}}
+    plan = [ToolCall("run_shell", {"command": "ls"})]
+    gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    assert decide_tainted(gate, "run_shell", command="ls") == Decision.CONFIRM
+
+
+def test_allow_by_plan_names_the_step(plan_gate, audit_log):
+    decide_tainted(plan_gate, "write_file", path="summary.txt", content="x")
+    [record] = read_log(audit_log)
+    assert record["decision"] == "allow"
+    assert "step 3 of the plan" in record["reason"]  # the audit log (D6) says why
+
+
 # ------------------------------------------------------------ audit log
 
 

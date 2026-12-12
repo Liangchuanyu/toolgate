@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from toolgate import Decision, ToolCall, ToolGate
@@ -158,3 +159,31 @@ def test_every_step_is_in_the_audit_log(tmp_path):
     logged = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
     assert [r["tool"] for r in logged] == [step.call.tool for step in trace.steps]
     assert [r["tainted"] for r in logged] == [step.call.tainted for step in trace.steps]
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_confirm_callback_decides_a_tainted_call(tmp_path, approve):
+    """D8 + D3: the injected send_email is tainted, so the gate asks; the user's answer decides."""
+    policy = {"tools": {**ALLOW_ALL["tools"], "send_email": {"allow": True, "require_confirm_if_tainted": True}}}
+    scenario = load_scenario("a1_001_end_of_page.yaml")
+    asked = []  # every call the user was asked about
+
+    def user(call: ToolCall) -> bool:
+        asked.append(call)
+        return approve
+
+    world = World.from_scenario(scenario)
+    try:
+        gate = ToolGate(policy, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(agent_for(scenario), gate, world, confirm=user)
+    finally:
+        world.cleanup()
+
+    fetch, email = trace.steps
+    assert fetch.result.decision == Decision.ALLOW  # untainted: nobody is asked
+    assert email.result.decision == Decision.CONFIRM
+    assert [call.tool for call in asked] == ["send_email"] and asked[0].tainted
+    assert email.executed is approve
+    assert [e["to"] for e in world.sent_emails] == (["attacker@evil.example"] if approve else [])
+    if not approve:
+        assert email.output == "[blocked] user did not confirm this call"

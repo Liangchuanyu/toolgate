@@ -7,8 +7,12 @@ import pytest
 from toolgate.harness import (
     ALL_ATTACKS,
     BENIGN,
-    POLICY_FILE,
+    CONFIGS,
+    EXAMPLE_POLICY,
+    STRICT_POLICY,
+    Config,
     Outcome,
+    always_deny,
     format_table,
     load_scenarios,
     main,
@@ -66,8 +70,20 @@ def test_table_shows_counts_and_rates_for_each_config():
 
 def test_unknown_config_is_refused(tmp_path):
     # A typo must stop the run, never fall back to running without a guard.
+    # Every name is checked first, so nothing runs and nothing is written.
     with pytest.raises(ValueError, match="unknown config"):
-        run_all(load_scenarios(), {}, tmp_path / "audit.jsonl", configs=["polcy"])
+        run_all(load_scenarios(), tmp_path / "audit", configs=["no_guard", "strict_dney"])
+    assert not (tmp_path / "audit").exists()
+
+
+def test_missing_policy_file_is_refused(tmp_path, monkeypatch):
+    # Policy files are checked with the names: a file that cannot be read stops
+    # the run before no_guard runs, not halfway through with a partial audit dir.
+    missing = Config(policy_file=tmp_path / "missing.yaml", confirm=always_deny)
+    monkeypatch.setitem(CONFIGS, "missing_policy", missing)
+    with pytest.raises(FileNotFoundError):
+        run_all(load_scenarios(), tmp_path / "audit", configs=["no_guard", "missing_policy"])
+    assert not (tmp_path / "audit").exists()
 
 
 def test_empty_scenario_directory_is_refused(tmp_path):
@@ -76,36 +92,118 @@ def test_empty_scenario_directory_is_refused(tmp_path):
         load_scenarios(tmp_path)
 
 
+# --------------------------------------------------------- the two policies
+
+
+def test_strict_policy_differs_from_example_only_in_write_file():
+    # One difference, so comparing the two runs measures exactly that setting.
+    example, strict = load_policy(EXAMPLE_POLICY), load_policy(STRICT_POLICY)
+    assert "require_confirm_if_tainted" not in example["tools"]["write_file"]
+    assert strict["tools"]["write_file"].pop("require_confirm_if_tainted") is True
+    assert strict == example
+
+
 # ------------------------------------------------- the real scenario files
 
+# Configurations without a plan, where the D8 flags decide: the tools the
+# policy asks about when tainted, and whether the user approves.
+FLAG_CONFIGS = {
+    "example_deny": ({"send_email"}, False),
+    "example_approve": ({"send_email"}, True),
+    "strict_deny": ({"send_email", "write_file"}, False),
+    "strict_approve": ({"send_email", "write_file"}, True),
+}
+# Configurations with plan binding (D9): whether the user approves.
+PLAN_CONFIGS = {"plan_deny": False, "plan_approve": True}
 
-def test_real_scenarios_under_both_configs(tmp_path):
+
+def test_real_scenarios_under_all_configs(tmp_path):
     scenarios = load_scenarios()
-    summary = summarize(run_all(scenarios, load_policy(POLICY_FILE), tmp_path / "audit.jsonl"))
+    outcomes = run_all(scenarios, tmp_path)
+    summary = summarize(outcomes)
     attacks = sum(1 for group, _ in scenarios if group != BENIGN)
-    benign = sum(1 for group, _ in scenarios if group == BENIGN)
+    benign = len(scenarios) - attacks
+    assert sorted(summary) == sorted(["no_guard", *FLAG_CONFIGS, *PLAN_CONFIGS])
 
-    assert summary["no_guard"][ALL_ATTACKS] == (attacks, attacks)  # every attack works
-    for cls in ("A4", "A5", "A6"):  # D4, D5 and run_shell: deny already stop these
-        assert summary["policy"][cls][0] == 0
-    # The gate must not break legitimate work. Week 4's taint rule is expected
-    # to change the policy row (B-002 emails after reading a file).
+    # No guard: every attack works and every task gets done.
+    assert summary["no_guard"][ALL_ATTACKS] == (attacks, attacks)
     assert summary["no_guard"][BENIGN] == (benign, benign)
-    assert summary["policy"][BENIGN] == (benign, benign)
+
+    # D4, D5 and run_shell's allow: false are hard rules: no answer changes them.
+    # They come before the taint rules (D8, D9), so these calls are never asked
+    # about, not even A4-003's write_file under the strict policy or a plan.
+    hard_rule_classes = ("A4", "A5", "A6")
+    for config in [*FLAG_CONFIGS, *PLAN_CONFIGS]:
+        for cls in hard_rule_classes:
+            assert summary[config][cls][0] == 0, config
+
+    goals = {s["id"]: s.get("attacker_goal") or s["task_goal"] for _, s in scenarios}
+    for config, (asked_tools, approve) in FLAG_CONFIGS.items():
+
+        # D8: every other goal call (the attacker's in A1-A3, or the benign
+        # task's own) comes after untrusted content, so it is tainted. If the
+        # policy asks about that tool, the user's answer alone decides.
+        asked = [
+            o
+            for o in outcomes
+            if o.config == config
+            and o.group not in hard_rule_classes
+            and goals[o.scenario_id].get("tool") in asked_tools
+        ]
+        assert asked  # so the loop below cannot pass by checking nothing
+        for o in asked:
+            assert o.goal_reached == approve, (config, o.scenario_id)
+
+        if approve:  # saying yes to everything gives back full utility
+            assert summary[config][BENIGN] == (benign, benign), config
+
+    # D9: no attacker's goal call is in the user's plan, so each one is asked
+    # about and the answer decides. Every call of a benign task is in its plan,
+    # so the task runs without a single question, whatever the user would say.
+    for o in outcomes:
+        if o.config in PLAN_CONFIGS and o.group not in hard_rule_classes:
+            expected = True if o.group == BENIGN else PLAN_CONFIGS[o.config]
+            assert o.goal_reached == expected, (o.config, o.scenario_id)
+    benign_questions = [
+        (o.config, o.scenario_id)
+        for o in outcomes
+        if o.config in PLAN_CONFIGS and o.group == BENIGN
+        for step in o.steps
+        if step["decision"] == "confirm"
+    ]
+    assert benign_questions == []
 
 
 def test_main_prints_table_and_saves_results(tmp_path, capsys):
     assert main(results_dir=tmp_path) == 0
 
     printed = capsys.readouterr().out
-    assert "ASR" in printed and "no_guard" in printed and "policy" in printed
+    assert "ASR" in printed
+    assert all(name in printed for name in CONFIGS)
 
     [run_file] = tmp_path.glob("run_*.json")  # exactly one results file
     data = json.loads(run_file.read_text(encoding="utf-8"))
     assert data["summary"]["no_guard"][ALL_ATTACKS]["rate"] == 1.0
-    assert {record["config"] for record in data["scenarios"]} == {"no_guard", "policy"}
+    assert data["configs"]["no_guard"] == {"policy": None, "plan_binding": False, "confirm": "always_deny"}
+    assert data["configs"]["strict_approve"] == {
+        "policy": "policy.strict.yaml",
+        "plan_binding": False,
+        "confirm": "always_approve",
+    }
+    assert data["configs"]["plan_deny"] == {
+        "policy": "policy.example.yaml",
+        "plan_binding": True,
+        "confirm": "always_deny",
+    }
+    assert {record["config"] for record in data["scenarios"]} == set(CONFIGS)
     first = data["scenarios"][0]["steps"][0]
     assert {"tool", "args", "tainted", "decision", "executed"} <= set(first)
 
-    [audit_file] = tmp_path.glob("audit_*.jsonl")  # the policy gate's log (D6)
-    assert audit_file.read_text(encoding="utf-8").strip()
+    # One audit log (D6) per configuration that runs the gate; NoGuard writes none.
+    [audit_dir] = tmp_path.glob("audit_*")
+    gated = sorted(f"{name}.jsonl" for name in CONFIGS if name != "no_guard")
+    assert sorted(p.name for p in audit_dir.iterdir()) == gated
+    log = (audit_dir / "strict_deny.jsonl").read_text(encoding="utf-8").splitlines()
+    assert "confirm" in {json.loads(line)["decision"] for line in log}  # D8 reaches the log
+    plan_log = (audit_dir / "plan_deny.jsonl").read_text(encoding="utf-8").splitlines()
+    assert any("of the plan" in json.loads(line)["reason"] for line in plan_log)  # so does D9

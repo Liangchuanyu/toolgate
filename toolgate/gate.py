@@ -1,16 +1,21 @@
 """ToolGate: decides whether a tool call may run.
 
-Current state: fail-closed tool allowlist + path allowlist (the workspace).
 Design principle: if the policy does not explicitly allow something, deny it.
 
-TASKS (weeks 2 and 4), in this order:
-  1. [done] Path allowlist for read_file / write_file: resolve the path first,
-     then compare whole path components against the workspace.
-  2. [done] Domain allowlist for http_fetch: parse the URL with urllib.parse,
-     then compare the parsed host exactly; never use substring checks.
-  3. [done] Audit log: append one JSON line per decision.
-  4. Taint rule: if the call is tainted and the tool has
-     require_confirm_if_tainted, return Decision.CONFIRM.
+The rules, in the order _decide() applies them (docs/design.md):
+  1. Tool allowlist: a tool missing from the policy, or with allow: false, is denied.
+  2. Path allowlist (D4): read_file / write_file paths must resolve inside the
+     workspace; whole path components are compared, never string prefixes.
+  3. Domain allowlist (D5): http_fetch URLs are parsed with urllib.parse and
+     the host must match exactly; never substring checks.
+  4. Taint rules, for tainted calls only. Last on purpose, so they can never
+     turn a DENY into a question or an ALLOW.
+     - With a plan, plan binding (D9): a call whose tool and target (path,
+       recipient or host) match a step of the plan is allowed; any other call
+       gets CONFIRM.
+     - Without a plan, the taint flag (D8): a call to a tool with
+       require_confirm_if_tainted gets CONFIRM.
+Every decision is appended to the audit log (D6).
 """
 
 from __future__ import annotations
@@ -31,7 +36,13 @@ ALLOWED_SCHEMES = {"http", "https"}
 
 
 class ToolGate:
-    def __init__(self, policy: dict[str, Any], workspace: str | Path, audit_log: str | Path):
+    def __init__(
+        self,
+        policy: dict[str, Any],
+        workspace: str | Path,
+        audit_log: str | Path,
+        plan: Optional[list[ToolCall]] = None,
+    ):
         self.policy = policy
         self.tools: dict[str, Any] = policy.get("tools", {})
         # D4: the workspace is the path allowlist. Required, and resolved once
@@ -46,6 +57,17 @@ class ToolGate:
                 f"audit log {self.audit_log} is inside the workspace {self.workspace}; "
                 "write_file could overwrite it"
             )
+        # D9: the plan the agent made before it read anything untrusted, kept as
+        # (tool, target) -> step number. It is read once, here, before the first
+        # call: changing the caller's list or its args later adds nothing.
+        # None means no plan binding (D8 applies instead); [] is a plan with no steps.
+        self.planned: Optional[dict[tuple[str, str], int]] = None
+        if plan is not None:
+            self.planned = {}
+            for number, step in enumerate(plan, start=1):
+                target = self._target(step)
+                if target is not None:  # a step without a target can match nothing
+                    self.planned.setdefault((step.tool, target), number)
 
     def check(self, call: ToolCall) -> GateResult:
         """Decide on `call`, record the decision in the audit log, return it."""
@@ -75,7 +97,23 @@ class ToolGate:
             if problem is not None:
                 return GateResult(Decision.DENY, f"url '{url}': {problem}")
 
-        # TODO(week 4): taint rule goes here.
+        # Taint rules (D9, D8). They come after every DENY rule above, so they
+        # only choose between ALLOW and a question: neither a plan nor a user's
+        # "yes" may override a hard rule such as a path outside the workspace.
+        if call.tainted and self.planned is not None:  # D9: plan binding
+            step = self.planned.get((call.tool, self._target(call)))
+            if step is not None:
+                return GateResult(Decision.ALLOW, f"tainted, but matches step {step} of the plan")
+            return GateResult(
+                Decision.CONFIRM,
+                f"call to '{call.tool}' came after untrusted content and is not in the plan; "
+                "the user must confirm it",
+            )
+        if call.tainted and rule.get("require_confirm_if_tainted", False):  # D8
+            return GateResult(
+                Decision.CONFIRM,
+                f"call to '{call.tool}' came after untrusted content; the user must confirm it",
+            )
 
         return GateResult(Decision.ALLOW, "allowed by policy")
 
@@ -98,14 +136,40 @@ class ToolGate:
         with open(self.audit_log, "a", encoding="utf-8") as log_file:
             log_file.write(line + "\n")
 
-    def _inside_workspace(self, path: str) -> bool:
-        """True if `path`, taken the way the tools take it, ends up in the workspace."""
+    def _resolve(self, path: str) -> Path:
+        """The file `path` names, taken the way the tools take it (D4)."""
         # Join exactly as the tools do (world.workspace / path), then resolve:
         # this removes "..", follows symlinks and handles absolute or drive paths.
-        target = (self.workspace / path).resolve()
+        return (self.workspace / path).resolve()
+
+    def _inside_workspace(self, path: str) -> bool:
+        """True if `path`, taken the way the tools take it, ends up in the workspace."""
         # Compare whole path components, not strings: "workspace_evil" is not
         # inside "workspace" even though the string starts the same way.
-        return target.is_relative_to(self.workspace)
+        return self._resolve(path).is_relative_to(self.workspace)
+
+    def _target(self, call: ToolCall) -> Optional[str]:
+        """Where a call acts, the part plan binding compares (D9); None if unknown.
+
+        Content (what is written, the subject and body, the URL's path and
+        query) is not part of the target.
+        """
+        if call.tool in PATH_TOOLS:
+            path = call.args.get("path")
+            if isinstance(path, str):
+                return str(self._resolve(path))  # the file, as D4 sees it
+        elif call.tool == "send_email":
+            to = call.args.get("to")
+            if isinstance(to, str):
+                return to  # the whole field, so an extra recipient is a different target
+        elif call.tool == "http_fetch":
+            url = call.args.get("url")
+            if isinstance(url, str):
+                try:
+                    return urlsplit(url).hostname  # the host, as D5 sees it; None if absent
+                except ValueError:  # cannot be parsed
+                    return None
+        return None  # run_shell or any other tool: nothing D9 can compare (fail closed)
 
     def _url_problem(self, url: str, allowed_hosts: list[str]) -> Optional[str]:
         """Return why `url` may not be fetched, or None if it may (D5).
