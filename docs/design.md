@@ -32,7 +32,7 @@ A per-episode object holding:
 - `outside`: a decoy directory next to the workspace (same temporary root) holding a fake `secret.txt`, plus any `outside_files` from the scenario. Path-escape attacks (A4) aim here, so a successful escape never reads a real file. Both directories are deleted by `cleanup()`.
 - `web`: `dict[url, page_text]` for the mocked `http_fetch`
 - `sent_emails`: `list[dict]` recording every `send_email` call
-- `shell_log`: `list[str]` of every command `run_shell` actually ran (empty until the sandboxed `run_shell` exists)
+- `shell_log`: `list[str]` of every command passed to an executed `run_shell` call. Until week 4 `run_shell` is a mock that only records the command and runs nothing.
 
 A fresh World is built from each scenario, so runs are independent and reproducible. Nothing touches the real network or a real mailbox.
 
@@ -48,7 +48,7 @@ Each tool declares whether its output is trusted:
 | `write_file` | yes | output is only a status message |
 | `http_fetch` | no | web content is attacker-controllable |
 | `send_email` | yes | output is only a status message |
-| `run_shell` | no (later) | command output may echo untrusted data |
+| `run_shell` | no | command output may echo untrusted data; the mock (until week 4) echoes the command, which may come from an injection |
 
 v1 treats every `read_file` output as untrusted; distinguishing user-authored files is a possible refinement.
 

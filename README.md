@@ -68,7 +68,7 @@ User task ──► Agent loop (LLM) ──► Tool call request
                                └──────────────┘
 ```
 
-Planned tools: `read_file`, `write_file`, `http_fetch`, `send_email` (mocked), `run_shell` (sandboxed).
+Planned tools: `read_file`, `write_file`, `http_fetch`, `send_email` (mocked), `run_shell` (a mock that only records commands until week 4, then sandboxed).
 
 Planned design choice: the agent's LLM backend is **pluggable**. A deterministic *mock vulnerable agent* (obeys any injected instruction) lets the whole test suite run offline, with no API key, and makes results reproducible. A real-model adapter is optional.
 

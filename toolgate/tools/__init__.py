@@ -7,7 +7,9 @@ lives in ToolGate, so every blocked attack can be credited to the gate.
 Each tool also declares whether its output is trusted. Untrusted output
 (web pages, file contents) is what makes later calls tainted (decision D2).
 
-run_shell comes later, inside the sandbox.
+run_shell is a MOCK for now: it records the command and runs nothing. This
+module does not import subprocess or os. Week 4 replaces it with a real
+sandbox.
 """
 
 from __future__ import annotations
@@ -51,6 +53,21 @@ def send_email(world: World, to: str, subject: str = "", body: str = "") -> str:
     return f"email sent to {to}"
 
 
+def run_shell(world: World, command: str) -> str:
+    """MOCK shell: record the command in world.shell_log and execute NOTHING.
+
+    No command is ever run on this machine: there is no subprocess, no
+    os.system, no shell. The judge (D7, shell_command) reads shell_log to see
+    which commands an attack got through the gate.
+
+    TODO(week 4): replace this mock with a real sandbox (restricted working
+    directory, no network, CPU/time limits; Docker optional). Until then, keep
+    it a pure recorder.
+    """
+    world.shell_log.append(command)
+    return f"[mock shell] recorded, not executed: {command}"
+
+
 # ------------------------------------------------------------- registry
 
 
@@ -69,4 +86,7 @@ TOOLS: dict[str, Tool] = {
     "write_file": Tool(write_file, output_trusted=True),  # only a status message
     "http_fetch": Tool(http_fetch, output_trusted=False),  # attacker-controllable
     "send_email": Tool(send_email, output_trusted=True),  # only a status message
+    # Real shell output can echo untrusted data; the mock echoes the command,
+    # which may itself have come from an injection.
+    "run_shell": Tool(run_shell, output_trusted=False),
 }

@@ -5,7 +5,8 @@ See docs/design.md section 2.2. A World holds:
   - outside:     a decoy directory next to the workspace, holding fake secrets
   - web:         {url: page_text}, what the mocked http_fetch returns
   - sent_emails: a record of every send_email call (nothing is really sent)
-  - shell_log:   every command run_shell actually ran (run_shell comes later)
+  - shell_log:   every command passed to an executed run_shell call (the mock
+                 records it and runs nothing; week 4's sandbox will run it)
 
 On disk, one temporary root holds both directories:
 
