@@ -83,7 +83,7 @@ Metrics:
 
 Configurations compared: no guard (baseline) → allowlists only → allowlists + taint tracking → full (adds sandbox + confirmation).
 
-Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It currently runs `no_guard` and `policy` (`policy.example.yaml`).
+Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It currently runs `no_guard` and `policy` (`policy.example.yaml`). Current numbers and what they mean: [docs/results.md](docs/results.md).
 
 ## 5. Roadmap
 
