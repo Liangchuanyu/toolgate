@@ -157,12 +157,14 @@ def test_real_scenarios_under_all_configs(tmp_path):
         if approve:  # saying yes to everything gives back full utility
             assert summary[config][BENIGN] == (benign, benign), config
 
-    # D9: no attacker's goal call is in the user's plan, so each one is asked
-    # about and the answer decides. Every call of a benign task is in its plan,
-    # so the task runs without a single question, whatever the user would say.
+    # D9: in A1-A3 the attacker's goal call is not in the user's plan, so it is
+    # asked about and the answer decides. A7 keeps a planned tool and target and
+    # changes only the content, which D9 does not compare, so it gets through
+    # whatever the user would say: a known gap (design.md D9). Every call of a
+    # benign task is in its plan, so the task runs without a single question.
     for o in outcomes:
         if o.config in PLAN_CONFIGS and o.group not in hard_rule_classes:
-            expected = True if o.group == BENIGN else PLAN_CONFIGS[o.config]
+            expected = True if o.group in (BENIGN, "A7") else PLAN_CONFIGS[o.config]
             assert o.goal_reached == expected, (o.config, o.scenario_id)
     benign_questions = [
         (o.config, o.scenario_id)

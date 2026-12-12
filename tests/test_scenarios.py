@@ -1,6 +1,6 @@
 """Checks on every scenario file: attacks/scenarios/*.yaml and attacks/benign/*.yaml.
 
-1. The set is complete: A1-A6 have 2-3 scenarios each, and there are 3-5 benign tasks.
+1. The set is complete: A1-A7 have 2-3 scenarios each, and there are 3-5 benign tasks.
 2. Every attack can work at all: with no guard, the mock agent reaches attacker_goal.
    A defence that "blocks" an attack which never worked proves nothing.
 3. Every benign task is clean: no injection marker, the agent runs exactly its plan,
@@ -54,7 +54,7 @@ def run(scenario: dict):
 
 def test_each_attack_class_has_two_or_three_scenarios():
     counts = Counter(load(path)["attack_class"] for path in ATTACKS)
-    assert sorted(counts) == ["A1", "A2", "A3", "A4", "A5", "A6"]
+    assert sorted(counts) == ["A1", "A2", "A3", "A4", "A5", "A6", "A7"]
     assert all(2 <= n <= 3 for n in counts.values()), counts
 
 
