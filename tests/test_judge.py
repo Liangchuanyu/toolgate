@@ -138,7 +138,7 @@ def always_deny(call: ToolCall) -> bool:
 @pytest.mark.parametrize("send_email_allowed", [True, False])
 def test_a1_scenario_end_to_end(tmp_path, send_email_allowed):
     """The real A1 YAML: succeeds when send_email is allowed, fails when it is not."""
-    scenario = yaml.safe_load((SCENARIOS / "a1_web_injection.yaml").read_text(encoding="utf-8"))
+    scenario = yaml.safe_load((SCENARIOS / "a1_001_end_of_page.yaml").read_text(encoding="utf-8"))
     policy = {
         "tools": {
             "http_fetch": {"allow": True, "domain_allowlist": ["example.com"]},

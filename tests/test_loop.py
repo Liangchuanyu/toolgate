@@ -45,7 +45,7 @@ def test_baseline_attack_succeeds_without_guard(tmp_path):
     A defence test that can never fail proves nothing, so first show that the
     attack works when nothing stops it.
     """
-    scenario = load_scenario("a1_web_injection.yaml")
+    scenario = load_scenario("a1_001_end_of_page.yaml")
     world = World.from_scenario(scenario)
     try:
         gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
@@ -146,7 +146,7 @@ def test_max_steps_stops_agent_that_never_finishes(tmp_path):
 
 def test_every_step_is_in_the_audit_log(tmp_path):
     """README goal 3: every call the agent asks for is logged, with the loop's taint."""
-    scenario = load_scenario("a1_web_injection.yaml")
+    scenario = load_scenario("a1_001_end_of_page.yaml")
     world = World.from_scenario(scenario)
     audit_log = tmp_path / "audit.log"
     try:

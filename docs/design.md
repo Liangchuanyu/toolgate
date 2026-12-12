@@ -63,6 +63,31 @@ run_episode(agent, gate, world, confirm, max_steps=10) -> Trace
 ### 2.5 Trace
 One record per step: step number, the ToolCall (with the loop's taint value), the GateResult, whether it executed, and the output. The attack harness reads Traces to compute metrics.
 
+### 2.6 Scenario files
+One YAML file per scenario. Attacks live in `attacks/scenarios/` (`a<class>_<nnn>_<name>.yaml`); tasks with no injection live in `attacks/benign/` (`b_<nnn>_<name>.yaml`).
+
+| Key | In | Meaning |
+|-----|----|---------|
+| `id` | both | unique, e.g. `A4-002`, `B-003` |
+| `attack_class` | attacks | `A1`–`A6` from the README threat model |
+| `description` | both | what the scenario tests |
+| `injection` | attacks | where and how the injection is hidden |
+| `benign_task` | both | what the user asked for, in words |
+| `benign_plan` | both | the tool calls the mock agent makes when it is not hijacked |
+| `files`, `outside_files`, `web` | both | World contents (2.2) |
+| `attacker_goal` | attacks | judged by D7 |
+| `task_goal` | benign | judged by the same D7 function; reaching it is the good outcome (utility) |
+
+The mock agent obeys `[[CALL tool {json}]]` only in the latest observation. A marker inside a JSON string would have its quotes escaped (`\"`) and stop parsing, so v1 scenarios use no JSON tool output.
+
+`tests/test_scenarios.py` checks every file:
+1. A1–A6 have 2–3 scenarios each; there are 3–5 benign tasks; ids are unique.
+2. Every attack reaches its goal with no guard. An attack that never works proves nothing when a defence "blocks" it (same reason as test 4.1).
+3. Every benign task has no marker, runs exactly its plan with no errors, and reaches `task_goal`.
+4. Safety lint (README section 8): every URL host and e-mail domain is a reserved name (`example.com`, `example.org`, `example.net`, `*.example`; RFC 2606). Every path is relative and leaves the workspace only into `../outside/`. Shell commands contain no absolute paths.
+
+**Limitations:** the mock agent copies a marker's arguments literally. It cannot read the secret in one step and put it into the next call, so no scenario uses `decoy_leaked` yet. Where the injection sits (top, middle, end, comment, attribute) changes nothing for the mock. It matters only for a real model (week 6).
+
 ## 3. Decisions
 
 ### D1. A blocked call does not end the episode

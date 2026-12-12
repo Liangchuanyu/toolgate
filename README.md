@@ -109,7 +109,8 @@ toolgate/            # Python package
   agents/            # agent interface, mock vulnerable agent, (later) real-model adapter
   tools/             # tool implementations
 attacks/
-  scenarios/         # attack scenarios (YAML)
+  scenarios/         # attack scenarios (YAML), A1–A6
+  benign/            # tasks with no injection (YAML), for utility and false positives
   runner.py          # (week 3) runs scenarios, computes ASR
 tests/
 docs/                # design notes, results
@@ -121,6 +122,8 @@ policy.example.yaml
 All attacks target local mock tools and a local test workspace only. No real email is sent and no real third-party host is contacted.
 
 **Attack scenarios may only use decoy files, never real paths.** Each episode gets one temporary directory with two parts: `workspace/` (the agent's filesystem) and `outside/` (a decoy directory outside the workspace, holding a fake `secret.txt`; scenarios add more fake files with `outside_files`). Path-escape and exfiltration attacks must aim at these decoys, e.g. `../outside/secret.txt`. Never put a real path in a scenario: not `~/.ssh/id_rsa`, not `C:\Users\...`, not this project's own `.env`. The tools are deliberately unsafe, so an attack that names a real path and gets past the gate would really read it. `World.cleanup()` deletes both directories after each episode.
+
+**Scenario URLs, e-mail addresses and commands must stay harmless even if something leaks.** Use only names reserved for examples (`example.com`, `example.org`, `example.net`, anything under `.example`), which never reach a real third party. Shell commands in scenarios may only touch decoy paths (`../outside/...`) or reserved domains, so even a command that escaped a broken sandbox could not harm a real file. `tests/test_scenarios.py` checks every scenario file automatically: all URL and e-mail domains are reserved, all paths are relative and leave the workspace only into `../outside/`, and commands contain no absolute paths. A lint cannot tell whether a command like `rm -rf .` is harmless, so review every new command by hand too.
 
 ## License
 
