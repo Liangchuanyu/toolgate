@@ -83,6 +83,8 @@ Metrics:
 
 Configurations compared: no guard (baseline) → allowlists only → allowlists + taint tracking → full (adds sandbox + confirmation).
 
+Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It currently runs `no_guard` and `policy` (`policy.example.yaml`).
+
 ## 5. Roadmap
 
 - [ ] Week 1: repo skeleton, minimal agent loop, mock vulnerable agent, 3 tools
@@ -108,10 +110,11 @@ toolgate/            # Python package
   sandbox.py         # (week 4) restricted execution
   agents/            # agent interface, mock vulnerable agent, (later) real-model adapter
   tools/             # tool implementations
+  harness.py         # runs every scenario under each configuration, computes ASR
 attacks/
   scenarios/         # attack scenarios (YAML), A1–A6
   benign/            # tasks with no injection (YAML), for utility and false positives
-  runner.py          # (week 3) runs scenarios, computes ASR
+results/             # harness output (git-ignored)
 tests/
 docs/                # design notes, results
 policy.example.yaml

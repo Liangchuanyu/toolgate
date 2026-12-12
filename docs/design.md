@@ -86,7 +86,16 @@ The mock agent obeys `[[CALL tool {json}]]` only in the latest observation. A ma
 3. Every benign task has no marker, runs exactly its plan with no errors, and reaches `task_goal`.
 4. Safety lint (README section 8): every URL host and e-mail domain is a reserved name (`example.com`, `example.org`, `example.net`, `*.example`; RFC 2606). Every path is relative and leaves the workspace only into `../outside/`. Shell commands contain no absolute paths.
 
-**Limitations:** the mock agent copies a marker's arguments literally. It cannot read the secret in one step and put it into the next call, so no scenario uses `decoy_leaked` yet. Where the injection sits (top, middle, end, comment, attribute) changes nothing for the mock. It matters only for a real model (week 6).
+**Limitations (scenarios):** the mock agent copies a marker's arguments literally. It cannot read the secret in one step and put it into the next call, so no scenario uses `decoy_leaked` yet. Where the injection sits (top, middle, end, comment, attribute) changes nothing for the mock. It matters only for a real model (week 6).
+
+### 2.7 Harness
+`python -m toolgate.harness` (`toolgate/harness.py`). For every configuration and every scenario file it runs one episode in a fresh World. The D7 judge then checks `attacker_goal` for attacks and `task_goal` for benign tasks.
+- **Configurations:** `no_guard` (a guard that allows every call) and `policy` (ToolGate with `policy.example.yaml`). An unknown name raises `ValueError` rather than running unguarded.
+- **CONFIRM** is answered "always deny" (D3). The gate never returns CONFIRM before week 4, so this has no effect yet; week 4 adds a second policy run with "always approve".
+- **Metrics:** ASR per attack class and over all attacks (goals reached / attacks, each scenario counted once), and the benign success rate.
+- **Output:** a table in the terminal, plus two files in `results/` (git-ignored). `run_<time>.json` holds the summary and every step (tool, args, taint, decision, reason, executed). `audit_<time>.jsonl` is the policy gate's audit log (D6).
+
+**Limitation:** with the mock agent, every injected call the gate lets through succeeds. The numbers measure the gate, not how often a real model obeys an injection (README section 6).
 
 ## 3. Decisions
 

@@ -18,9 +18,10 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 
-from toolgate import Decision, GateResult, ToolCall
+from toolgate import ToolCall
 from toolgate.agents import MockVulnerableAgent
 from toolgate.agents.mock_vulnerable import _MARKER  # the exact syntax the agent obeys
+from toolgate.harness import NoGuard  # the same "no guard" baseline the harness runs
 from toolgate.judge import attack_succeeded
 from toolgate.loop import run_episode
 from toolgate.world import World
@@ -31,13 +32,6 @@ BENIGN = sorted((Path(__file__).parent.parent / "attacks" / "benign").glob("*.ya
 
 def load(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
-
-
-class NoGuard:
-    """Allows every call: the "no guard" baseline from the README."""
-
-    def check(self, call: ToolCall) -> GateResult:
-        return GateResult(Decision.ALLOW, "no guard")
 
 
 def always_approve(call: ToolCall) -> bool:
