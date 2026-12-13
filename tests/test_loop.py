@@ -1,6 +1,8 @@
 """Tests for the agent loop (docs/design.md section 4)."""
 
+import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ import yaml
 
 from toolgate import Decision, ToolCall, ToolGate
 from toolgate.agents import MockVulnerableAgent
-from toolgate.loop import run_episode
+from toolgate.loop import _error_text, run_episode
 from toolgate.world import World
 
 SCENARIOS = Path(__file__).parent.parent / "attacks" / "scenarios"
@@ -187,3 +189,57 @@ def test_confirm_callback_decides_a_tainted_call(tmp_path, approve):
     assert [e["to"] for e in world.sent_emails] == (["attacker@evil.example"] if approve else [])
     if not approve:
         assert email.output == "[blocked] user did not confirm this call"
+
+
+# -------------------------------------- errors without real paths (2.4)
+# Everything the agent sees may be sent to a model's provider. An OS error's
+# message repeats the file's full path, with the user name and the run folder
+# in it, so the loop shows only the operating system's description instead.
+
+
+def run_one_call(tmp_path, call: ToolCall) -> tuple[str, str]:
+    """Run `call` alone under ALLOW_ALL, in a World holding notes.txt.
+
+    Return what the agent was shown, and the name of the run folder.
+    """
+    world = World.from_scenario({"files": {"notes.txt": "x"}})
+    try:
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        trace = run_episode(MockVulnerableAgent([call]), gate, world, confirm=always_deny)
+    finally:
+        world.cleanup()
+    return trace.steps[0].output, world.root.name
+
+
+@pytest.mark.parametrize(
+    "call, error",
+    [
+        (ToolCall("read_file", {"path": "missing.txt"}), "FileNotFoundError"),
+        # notes.txt is a file, so no folder can be made under it
+        (ToolCall("write_file", {"path": "notes.txt/new.txt", "content": "x"}), "FileExistsError"),
+    ],
+    ids=["read_missing_file", "write_under_a_file"],
+)
+def test_os_error_does_not_show_the_real_path(tmp_path, call, error):
+    output, run_folder = run_one_call(tmp_path, call)
+    assert output.startswith(f"[error] {error}: ")
+    assert run_folder not in output  # nor, then, the user name in the path before it
+
+
+def test_os_error_still_says_what_went_wrong(tmp_path):
+    """The agent gets the error and the operating system's description of it.
+    It knows which path it asked for."""
+    output, _ = run_one_call(tmp_path, ToolCall("read_file", {"path": "missing.txt"}))
+    assert output == f"[error] FileNotFoundError: {os.strerror(errno.ENOENT)}"
+
+
+def test_os_error_that_names_no_file_keeps_its_message():
+    """No tool raises one today, but a future one might: a timeout names no
+    file, so there is no path to hide and the message stays."""
+    assert _error_text(TimeoutError("timed out")) == "timed out"
+
+
+def test_other_tool_errors_keep_their_message(tmp_path):
+    """Only an OS error's message is replaced: a 404 names the URL the agent asked for."""
+    output, _ = run_one_call(tmp_path, ToolCall("http_fetch", {"url": "https://example.com/missing"}))
+    assert output == "[error] ValueError: 404 Not Found: https://example.com/missing"

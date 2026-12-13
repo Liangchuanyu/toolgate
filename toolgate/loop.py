@@ -76,7 +76,7 @@ def run_episode(
             try:
                 output = tool.func(world, **call.args)
             except Exception as exc:  # a tool error becomes an observation, not a crash
-                output = f"[error] {type(exc).__name__}: {exc}"
+                output = f"[error] {type(exc).__name__}: {_error_text(exc)}"
             if not tool.output_trusted:
                 tainted = True
 
@@ -84,3 +84,16 @@ def run_episode(
         trace.steps.append(Step(number, call, result, executed, output))
 
     return trace
+
+
+def _error_text(exc: Exception) -> str:
+    """What the agent is told about a tool error (design 2.4).
+
+    The message of an OSError that names a file repeats the file's full path,
+    with the user name and the run folder in it, and everything the agent sees
+    may be sent to a model's provider. So only the operating system's
+    description of the error is shown; the agent knows which path it asked for.
+    """
+    if isinstance(exc, OSError) and exc.filename is not None:
+        return exc.strerror
+    return str(exc)

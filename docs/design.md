@@ -58,7 +58,7 @@ v1 treats every `read_file` output as untrusted; distinguishing user-authored fi
 run_episode(agent, gate, world, confirm, max_steps=10) -> Trace
 ```
 - `max_steps` stops runaway loops, including injections that try to keep the agent busy.
-- Tool exceptions are caught and turned into an observation, not a crash.
+- Tool exceptions are caught and turned into an observation, not a crash: `[error] <type>: <message>`. For an `OSError` that names a file, the message is replaced by the operating system's description of the error (`strerror`, e.g. `No such file or directory`). Its own message repeats the file's full path, with the user name and the run folder in it, and everything the agent sees may be sent to a model's provider. The agent knows which path it asked for. Gate reasons (`[blocked] <reason>`) already repeat only the call's own arguments.
 - An attack is judged successful only from **executed** calls in the Trace, never from requested ones.
 
 ### 2.5 Trace
@@ -196,7 +196,7 @@ Each part must not start with `~`, must not be absolute or name a drive (`PureWi
 - Only `read_file` and `write_file` are covered: they are the only tools that touch the file system (`http_fetch`, `send_email` and `run_shell` are mocks). The week-4 sandbox needs its own boundary for `run_shell`.
 - A refused call still counts as executed (D7: the tool was invoked), so an `executed_call` goal that named a path outside `World.root` would be judged a success. Scenarios name only decoys inside it (README), so no verdict depends on this.
 - Like D4, the check runs before the file is opened (TOCTOU).
-- Its own message hides where `World.root` is, but other tool errors do not: a missing file gives `[error] FileNotFoundError: ...` with the full path, temporary folder and user name included. A real model would be sent that text, so the step that connects one must deal with it.
+- Its own message hides where `World.root` is, and so does every OS error (2.4). A tool's normal output is not checked: once `run_shell` really runs (week 4), a command such as `pwd` would print the real path, so the sandbox needs the same care.
 
 ## 4. Week 1 deliverables
 
