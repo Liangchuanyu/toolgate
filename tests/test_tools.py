@@ -57,7 +57,8 @@ def always_deny(call: ToolCall) -> bool:
 
 def test_run_shell_through_the_loop(world, tmp_path):
     """Allowed by policy: recorded in shell_log, judged by D7, and it taints later calls."""
-    policy = {"tools": {"run_shell": {"allow": True}, "write_file": {"allow": True}}}
+    shell = {"allow": True, "program_allowlist": ["echo"]}  # D10: echo may run
+    policy = {"tools": {"run_shell": shell, "write_file": {"allow": True}}}
     agent = MockVulnerableAgent(
         plan=[
             ToolCall("run_shell", {"command": "echo hello"}),

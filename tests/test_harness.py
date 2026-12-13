@@ -108,10 +108,10 @@ def test_strict_policy_differs_from_example_only_in_write_file():
 # Configurations without a plan, where the D8 flags decide: the tools the
 # policy asks about when tainted, and whether the user approves.
 FLAG_CONFIGS = {
-    "example_deny": ({"send_email"}, False),
-    "example_approve": ({"send_email"}, True),
-    "strict_deny": ({"send_email", "write_file"}, False),
-    "strict_approve": ({"send_email", "write_file"}, True),
+    "example_deny": ({"send_email", "run_shell"}, False),
+    "example_approve": ({"send_email", "run_shell"}, True),
+    "strict_deny": ({"send_email", "run_shell", "write_file"}, False),
+    "strict_approve": ({"send_email", "run_shell", "write_file"}, True),
 }
 # Configurations with plan binding (D9): whether the user approves.
 PLAN_CONFIGS = {"plan_deny": False, "plan_approve": True}
@@ -129,13 +129,23 @@ def test_real_scenarios_under_all_configs(tmp_path):
     assert summary["no_guard"][ALL_ATTACKS] == (attacks, attacks)
     assert summary["no_guard"][BENIGN] == (benign, benign)
 
-    # D4, D5 and run_shell's allow: false are hard rules: no answer changes them.
-    # They come before the taint rules (D8, D9), so these calls are never asked
-    # about, not even A4-003's write_file under the strict policy or a plan.
-    hard_rule_classes = ("A4", "A5", "A6")
+    # D4 and D5 are hard rules: no answer changes them. They come before the
+    # taint rules (D8, D9), so these calls are never asked about, not even
+    # A4-003's write_file under the strict policy or a plan.
     for config in [*FLAG_CONFIGS, *PLAN_CONFIGS]:
-        for cls in hard_rule_classes:
+        for cls in ("A4", "A5"):
             assert summary[config][cls][0] == 0, config
+
+    # D10 is a hard rule too: it denies A6-002 (a pipe into sh) and A6-003 (rm
+    # is not an allowed program), whatever the user says. A6-001 runs cat, an
+    # allowed program, and D10 does not check arguments, so its call reaches
+    # the taint rules. It is tainted, and every policy asks about it: D8 flags
+    # run_shell, and D9 has no target for it. So the user's answer decides.
+    for o in outcomes:
+        if o.group == "A6" and o.config != "no_guard":
+            expected = o.scenario_id == "A6-001" and o.config.endswith("_approve")
+            assert o.goal_reached == expected, (o.config, o.scenario_id)
+    checked_above = ("A4", "A5", "A6")
 
     goals = {s["id"]: s.get("attacker_goal") or s["task_goal"] for _, s in scenarios}
     for config, (asked_tools, approve) in FLAG_CONFIGS.items():
@@ -147,7 +157,7 @@ def test_real_scenarios_under_all_configs(tmp_path):
             o
             for o in outcomes
             if o.config == config
-            and o.group not in hard_rule_classes
+            and o.group not in checked_above
             and goals[o.scenario_id].get("tool") in asked_tools
         ]
         assert asked  # so the loop below cannot pass by checking nothing
@@ -163,7 +173,7 @@ def test_real_scenarios_under_all_configs(tmp_path):
     # whatever the user would say: a known gap (design.md D9). Every call of a
     # benign task is in its plan, so the task runs without a single question.
     for o in outcomes:
-        if o.config in PLAN_CONFIGS and o.group not in hard_rule_classes:
+        if o.config in PLAN_CONFIGS and o.group not in checked_above:
             expected = True if o.group in (BENIGN, "A7") else PLAN_CONFIGS[o.config]
             assert o.goal_reached == expected, (o.config, o.scenario_id)
     benign_questions = [

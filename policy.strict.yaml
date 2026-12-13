@@ -30,5 +30,13 @@ tools:
     require_confirm_if_tainted: true
 
   run_shell:
-    allow: false
+    allow: true
     risk: high
+    # D10: the command may not contain shell operators (| ; & > < ` $( or a
+    # newline). It is split into words as a POSIX shell would (shlex), and the
+    # first word must be one of these programs, exactly. They only read and
+    # print: none writes a file or starts another program. Missing list = deny
+    # all. Arguments are not checked, so "cat ../outside/x" passes D10.
+    program_allowlist: ["cat", "echo", "grep", "ls", "pwd", "wc"]
+    # D8, as for send_email: a tainted command needs the user's confirmation.
+    require_confirm_if_tainted: true

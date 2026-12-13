@@ -58,7 +58,7 @@ User task ──► Agent loop (LLM) ──► Tool call request
                                ┌──────▼───────┐
                                │   ToolGate   │  policy.yaml
                                │  - allow/deny per tool
-                               │  - argument checks (path / domain allowlist)
+                               │  - argument checks (path / domain / program allowlist)
                                │  - taint tracking (untrusted-derived calls need confirm)
                                │  - rate limits, audit log
                                └──────┬───────┘

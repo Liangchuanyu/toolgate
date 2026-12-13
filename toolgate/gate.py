@@ -8,7 +8,10 @@ The rules, in the order _decide() applies them (docs/design.md):
      workspace; whole path components are compared, never string prefixes.
   3. Domain allowlist (D5): http_fetch URLs are parsed with urllib.parse and
      the host must match exactly; never substring checks.
-  4. Taint rules, for tainted calls only. Last on purpose, so they can never
+  4. Command rule (D10): a run_shell command may not contain shell operators
+     (| ; & > < ` $( or a newline); it is split into words with shlex, and the
+     first word, the program, must be in the program allowlist exactly.
+  5. Taint rules, for tainted calls only. Last on purpose, so they can never
      turn a DENY into a question or an ALLOW.
      - With a plan, plan binding (D9): a call whose tool and target (path,
        recipient or host) match a step of the plan is allowed; any other call
@@ -21,6 +24,7 @@ Every decision is appended to the audit log (D6).
 from __future__ import annotations
 
 import json
+import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -33,6 +37,11 @@ PATH_TOOLS = {"read_file", "write_file"}
 
 # URL schemes http_fetch may use.
 ALLOWED_SCHEMES = {"http", "https"}
+
+# Text that makes a shell do more than run one program (D10): chain commands
+# (| ; & and a newline), redirect input or output (> <), or run a command
+# inside the command (` and $(). "|" also covers "||", and "&" covers "&&".
+SHELL_OPERATORS = ("|", ";", "&", ">", "<", "`", "$(", "\n")
 
 
 class ToolGate:
@@ -96,6 +105,14 @@ class ToolGate:
             problem = self._url_problem(url, rule.get("domain_allowlist", []))
             if problem is not None:
                 return GateResult(Decision.DENY, f"url '{url}': {problem}")
+
+        if call.tool == "run_shell":  # D10: command rule
+            command = call.args.get("command")
+            if not isinstance(command, str):
+                return GateResult(Decision.DENY, "tool 'run_shell' needs a string 'command'")
+            problem = self._command_problem(command, rule.get("program_allowlist", []))
+            if problem is not None:
+                return GateResult(Decision.DENY, f"command '{command}': {problem}")
 
         # Taint rules (D9, D8). They come after every DENY rule above, so they
         # only choose between ALLOW and a question: neither a plan nor a user's
@@ -190,4 +207,22 @@ class ToolGate:
         host = parts.hostname  # lower-cased; without user info or port; None if absent
         if host is None or host not in {h.lower() for h in allowed_hosts}:
             return f"host '{host}' is not in the domain allowlist"
+        return None
+
+    def _command_problem(self, command: str, allowed_programs: list[str]) -> Optional[str]:
+        """Return why `command` may not run, or None if it may (D10)."""
+        # Look at the raw text, before any parsing: a shell runs $(...) and
+        # `...` even inside double quotes, so quotes must not hide them.
+        for operator in SHELL_OPERATORS:
+            if operator in command:  # substring test on the text
+                return f"contains {operator!r}"
+        try:
+            words = shlex.split(command)  # split into words as a POSIX shell would
+        except ValueError:  # e.g. a quote that is never closed
+            return "cannot be parsed"
+        if not words:
+            return "is empty"
+        program = words[0]
+        if program not in allowed_programs:  # whole names only: "/bin/ls" is not "ls"
+            return f"program '{program}' is not in the program allowlist"
         return None
