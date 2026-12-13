@@ -11,7 +11,11 @@ The rules, in the order _decide() applies them (docs/design.md):
   4. Command rule (D10): a run_shell command may not contain shell operators
      (| ; & > < ` $( or a newline); it is split into words with shlex, and the
      first word, the program, must be in the program allowlist exactly.
-  5. Taint rules, for tainted calls only. Last on purpose, so they can never
+  5. Argument rule (D11): every later word that could be a path (a plain
+     word, the value of --option=value, the rest of -fVALUE) must resolve
+     inside the workspace as D4 resolves it; "$", "~", absolute paths and
+     drives are refused.
+  6. Taint rules, for tainted calls only. Last on purpose, so they can never
      turn a DENY into a question or an ALLOW.
      - With a plan, plan binding (D9): a call whose tool and target (path,
        recipient or host) match a step of the plan is allowed; any other call
@@ -26,7 +30,7 @@ from __future__ import annotations
 import json
 import shlex
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -106,11 +110,13 @@ class ToolGate:
             if problem is not None:
                 return GateResult(Decision.DENY, f"url '{url}': {problem}")
 
-        if call.tool == "run_shell":  # D10: command rule
+        if call.tool == "run_shell":  # D10 and D11: command rules
             command = call.args.get("command")
             if not isinstance(command, str):
                 return GateResult(Decision.DENY, "tool 'run_shell' needs a string 'command'")
-            problem = self._command_problem(command, rule.get("program_allowlist", []))
+            problem = self._command_problem(command, rule.get("program_allowlist", []))  # D10
+            if problem is None:  # D10 passed, so the command splits into words
+                problem = self._argument_problem(shlex.split(command)[1:])  # D11
             if problem is not None:
                 return GateResult(Decision.DENY, f"command '{command}': {problem}")
 
@@ -226,3 +232,35 @@ class ToolGate:
         if program not in allowed_programs:  # whole names only: "/bin/ls" is not "ls"
             return f"program '{program}' is not in the program allowlist"
         return None
+
+    def _argument_problem(self, arguments: list[str]) -> Optional[str]:
+        """Return why an argument may not be used, or None if every one may (D11).
+
+        The gate cannot know which words a program reads as paths, so every
+        word that could be one is checked as one, the way D4 checks a path.
+        """
+        for argument in arguments:
+            if "$" in argument:  # a shell would put a variable's value here
+                return f"argument '{argument}' contains '$'"
+            for path in self._possible_paths(argument):
+                if path.startswith("~"):  # a shell would put a home directory here
+                    return f"argument '{argument}' names a path that starts with '~'"
+                if PureWindowsPath(path).anchor:  # "/x", "C:x", "C:/x", "//host/x"
+                    return f"argument '{argument}' names an absolute path or a drive"
+                if not self._inside_workspace(path):  # D4: resolve, then compare whole parts
+                    return f"argument '{argument}' names a path outside the workspace"
+        return None
+
+    def _possible_paths(self, argument: str) -> list[str]:
+        """The parts of `argument` that a program could read as a path (D11)."""
+        if not argument.startswith("-"):
+            return [argument]  # a plain word: all of it
+        if argument.startswith("--"):
+            option, equals, value = argument.partition("=")
+            if equals:
+                return [value]  # --file=PATH: the part after "="
+            return []  # --recursive: a switch without a value
+        # A short option can take the rest of its word as its value: -fPATH.
+        # In -rfPATH the value starts after the second letter. The gate cannot
+        # know which letter takes a value, so it tries every place one could start.
+        return [argument[i:] for i in range(2, len(argument))]

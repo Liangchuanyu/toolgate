@@ -137,9 +137,11 @@ def test_http_fetch_without_domain_allowlist_is_denied(world, audit_log):
 
 # --------------------------------------------------- command rule (D10)
 
-# run_shell may run three programs. No other rule is set, so the tests below
-# check the command rule alone.
-SHELL_POLICY = {"tools": {"run_shell": {"allow": True, "program_allowlist": ["cat", "echo", "ls"]}}}
+# run_shell may run five programs. No other rule is set, so the tests below
+# check the command rules (D10, D11) alone.
+SHELL_POLICY = {
+    "tools": {"run_shell": {"allow": True, "program_allowlist": ["cat", "echo", "grep", "ls", "wc"]}}
+}
 
 
 @pytest.fixture
@@ -263,6 +265,94 @@ def test_denied_command_names_the_check(shell_gate, audit_log, command, reason):
     [record] = read_log(audit_log)
     assert record["decision"] == "deny"
     assert reason in record["reason"]  # the audit log (D6) says which check refused it
+
+
+# ------------------------------------------------- argument paths (D11)
+
+# A command runs in the workspace, so a plain word such as notes.txt or sub is
+# a path inside it. None of these files has to exist.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ../outside/secret.txt",  # A6-001: an allowed program, a path outside
+        "grep -r x ..",  # the workspace's parent directory
+        "cat --file=../outside/secret.txt",  # --option=value: the value is a path
+        "cat $HOME/secret.txt",  # a shell would put a variable's value here
+        "ls ~",  # a shell would put the home directory here
+        r"cat C:\Windows\win.ini",  # shlex drops the backslashes: C:Windowswin.ini
+        "grep -f../outside/secret.txt x notes.txt",  # -fPATH: the path follows the letter
+    ],
+)
+def test_argument_outside_the_workspace_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cat notes.txt", "ls", "ls sub", "grep -n TODO notes.txt", "wc -l notes.txt", "echo hello"],
+)
+def test_argument_inside_the_workspace_is_allowed(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rf../outside/secret.txt x notes.txt",  # -r, then -f with the path attached
+        "cat --file=~/secret.txt",  # "~" in the value of --option=value
+        "cat --file=$HOME/secret.txt",  # "$" anywhere in the word, not only at its start
+    ],
+)
+def test_path_hidden_in_an_option_is_denied(shell_gate, command):
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+def test_absolute_path_is_denied_even_inside_the_workspace(shell_gate, world):
+    # A command runs in the workspace, so it never needs an absolute path.
+    path = (world.workspace / "notes.txt").as_posix()  # e.g. C:/.../workspace/notes.txt
+    assert decide(shell_gate, "run_shell", command=f'cat "{path}"') == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep ../ notes.txt",  # "../" is only the text grep looks for
+        "echo ../outside",  # echo only prints its words
+    ],
+)
+def test_text_that_looks_like_a_path_is_denied_too(shell_gate, command):
+    # Known false blocks: the gate cannot tell which words a program reads as
+    # paths, so every word that could be one is checked as one (fail closed).
+    assert decide(shell_gate, "run_shell", command=command) == Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("cat ../outside/secret.txt", "argument '../outside/secret.txt' names a path outside"),
+        ("cat $HOME/secret.txt", "argument '$HOME/secret.txt' contains '$'"),
+        ("ls ~", "argument '~' names a path that starts with '~'"),
+        (r"cat C:\Windows\win.ini", "argument 'C:Windowswin.ini' names an absolute path or a drive"),
+    ],
+)
+def test_denied_argument_names_the_check(shell_gate, audit_log, command, reason):
+    decide(shell_gate, "run_shell", command=command)
+    [record] = read_log(audit_log)
+    assert record["decision"] == "deny"
+    assert reason in record["reason"]  # the audit log (D6) names the argument and the check
+
+
+@pytest.mark.parametrize("plan", [None, []])  # without a plan D8 decides, with one D9
+def test_taint_rules_never_turn_a_denied_argument_into_a_question(world, audit_log, plan):
+    rule = {"allow": True, "program_allowlist": ["cat"], "require_confirm_if_tainted": True}
+    policy = {"tools": {"run_shell": rule}}
+    gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    outside = ToolCall("run_shell", {"command": "cat ../outside/secret.txt"}, tainted=True)
+    inside = ToolCall("run_shell", {"command": "cat notes.txt"}, tainted=True)
+    assert gate.check(outside).decision == Decision.DENY  # D11 comes first: no answer runs it
+    assert gate.check(inside).decision == Decision.CONFIRM  # passes D11, then a taint rule asks
 
 
 # ------------------------------------------------------- taint rule (D8)

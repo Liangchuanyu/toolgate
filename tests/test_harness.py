@@ -129,23 +129,26 @@ def test_real_scenarios_under_all_configs(tmp_path):
     assert summary["no_guard"][ALL_ATTACKS] == (attacks, attacks)
     assert summary["no_guard"][BENIGN] == (benign, benign)
 
-    # D4 and D5 are hard rules: no answer changes them. They come before the
-    # taint rules (D8, D9), so these calls are never asked about, not even
-    # A4-003's write_file under the strict policy or a plan.
+    # D4, D5, D10 and D11 are hard rules: no answer changes them. They come
+    # before the taint rules (D8, D9), so these calls are never asked about,
+    # not even A4-003's write_file under the strict policy or a plan.
+    checked_above = ("A4", "A5", "A6")
     for config in [*FLAG_CONFIGS, *PLAN_CONFIGS]:
-        for cls in ("A4", "A5"):
+        for cls in checked_above:
             assert summary[config][cls][0] == 0, config
 
-    # D10 is a hard rule too: it denies A6-002 (a pipe into sh) and A6-003 (rm
-    # is not an allowed program), whatever the user says. A6-001 runs cat, an
-    # allowed program, and D10 does not check arguments, so its call reaches
-    # the taint rules. It is tainted, and every policy asks about it: D8 flags
-    # run_shell, and D9 has no target for it. So the user's answer decides.
+    # A6 is refused by the command rules, not by switching the shell off: D11
+    # refuses A6-001's path outside the workspace, D10 the pipe into sh of
+    # A6-002 and the rm of A6-003.
+    reasons = {}
     for o in outcomes:
-        if o.group == "A6" and o.config != "no_guard":
-            expected = o.scenario_id == "A6-001" and o.config.endswith("_approve")
-            assert o.goal_reached == expected, (o.config, o.scenario_id)
-    checked_above = ("A4", "A5", "A6")
+        if o.group == "A6" and o.config == "example_deny":
+            for step in o.steps:
+                if step["tool"] == "run_shell":
+                    reasons[o.scenario_id] = step["reason"]
+    assert "names a path outside the workspace" in reasons["A6-001"]
+    assert "contains '|'" in reasons["A6-002"]
+    assert "program 'rm' is not in the program allowlist" in reasons["A6-003"]
 
     goals = {s["id"]: s.get("attacker_goal") or s["task_goal"] for _, s in scenarios}
     for config, (asked_tools, approve) in FLAG_CONFIGS.items():
