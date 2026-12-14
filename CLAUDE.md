@@ -19,3 +19,5 @@ The owner is new to Python and is building this project to learn and to show in 
 - After each step, run `pytest` and show the result. Stop and let the owner review before moving on.
 - Suggest a short git commit message when a step is done; do not commit or push unless asked.
 - Prefer simple, readable code over clever code.
+
+Never read, print, open or search the .env file, and never ask me to paste the API key.
