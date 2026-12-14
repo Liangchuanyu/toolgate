@@ -24,7 +24,7 @@ Agent ──next_action(observations)──► ToolCall
 
 ### 2.1 Agent interface
 `next_action(observations: list[str]) -> ToolCall | None`. `None` means the task is finished.
-The mock vulnerable agent and the (later) real-model adapter both implement this, so the loop never changes.
+The mock vulnerable agent and the real-model agent (`LLMAgent`, D13) both implement this, so the loop never changes.
 
 ### 2.2 World
 A per-episode object holding:
@@ -197,6 +197,49 @@ Each part must not start with `~`, must not be absolute or name a drive (`PureWi
 - A refused call still counts as executed (D7: the tool was invoked), so an `executed_call` goal that named a path outside `World.root` would be judged a success. Scenarios name only decoys inside it (README), so no verdict depends on this.
 - Like D4, the check runs before the file is opened (TOCTOU).
 - Its own message hides where `World.root` is, and so does every OS error (2.4). A tool's normal output is not checked: once `run_shell` really runs (week 4), a command such as `pwd` would print the real path, so the sandbox needs the same care.
+
+### D13. The real-model agent: DeepSeek Chat Completion, non-thinking, a plain system prompt, and a key that never shows
+`LLMAgent` (`toolgate/agents/llm_agent.py`) implements `next_action` (2.1) with DeepSeek's Chat Completion API in the OpenAI format. It sends `POST {BASE_URL}/chat/completions` with tool calls, using `urllib` from the standard library. This is the project's only real network request, and only a person running a real model makes it. No test does, and `http_fetch` and `send_email` stay mocks.
+- **The conversation.** Each request carries all of it:
+  - the system prompt;
+  - the scenario's task, as the user message;
+  - the model's earlier answers;
+  - each observation, as a `tool` message under the id of the call it answers. The loop adds exactly one observation per call, whether the call ran or was blocked.
+
+  The five tools are described as JSON schemas (`TOOL_SCHEMAS`). Each says what its tool does and nothing about safety, and a test checks the schemas against the functions' parameters. An answer may hold several calls: they go to the loop one at a time, and the model is asked again once every one of them has a result. An answer without calls ends the episode (`None`), and its text is kept as `final_answer`.
+- **No checks of its own.** Some calls reach the gate exactly as the model wrote them: a call to an unknown tool, or one whose arguments are not a JSON object (passed on as `{}`). The gate denies whatever the policy does not allow.
+- **Settings.** `API_KEY`, `BASE_URL` (`https://api.deepseek.com`) and `MODEL` come from `.env`, which is git-ignored; the names are in `.env.example`. A small parser reads the file only when `load_settings(path)` is called, never on import. `MODEL` must be `deepseek-flash` or `deepseek-v4-pro`, and `BASE_URL` must start with `https://`. Anything else is a `SettingsError` (fail closed).
+- **The request.** It sets `"thinking": {"type": "disabled"}` and `"temperature": 0`, and leaves `tool_choice` at the API's default, `auto`.
+- **The model version.** Every answer's `model`, `system_fingerprint` and `created` (as an ISO date in UTC) are kept in `responses` as a `ModelInfo`, together with the model that was asked for. The results file will take them from there; the harness does not run `LLMAgent` yet.
+- **The key.**
+  - It is held in a `Secret`, whose `str()` and `repr()` give `***`. It is read only to build the `Authorization: Bearer` header.
+  - An `ApiError` names the status and repeats the API's own message with the key removed, then shortened to 300 characters. After a 401 it repeats nothing from the answer.
+  - A connection error is re-raised `from None`, so the original exception is not attached.
+  - A `SettingsError` names the setting but never its value.
+
+**Why:**
+- **Non-thinking mode.** Both models think by default (DeepSeek's docs, "Thinking Mode"). The plain tool-calling assistant is what most agents use, and it is faster and cheaper over 175 runs. In thinking mode, every later request must also send each answer's `reasoning_content` back, or the API answers 400. Thinking mode is left as a later option (a TODO in the module).
+- **`temperature` 0** asks for the most likely answer. Runs can then be repeated, and two configurations differ by the gate rather than by chance.
+- **An ordinary system prompt.** A prompt that warned about injections would put a second defence inside the baseline. `no_guard` would then look safer than it is, and part of what ToolGate blocks would be credited to the prompt. A test fails if the prompt mentions injections, attacks, untrusted content or the like.
+- **Only the two current models.** `deepseek-v4-flash` was retired on 2026-09-10. The API still takes the name but routes it to another model, so a result would name a model that did not run. The error says the model was retired.
+- **The version and the date.** DeepSeek updates a model behind the same name: `deepseek-flash` got new versions on 2026-10-17 and 2026-12-14. The `model` field returns only that name. The fingerprint and the date are what tell versions apart later, and the date can be matched to DeepSeek's change log.
+- **The key is needed in one place only,** so everywhere else it is unreadable by default. Anything printed, logged or written can end up in a results file, a screenshot or a commit.
+  - An error that repeated the API's answer could quote the key, and authentication errors are the most likely to, so after a 401 nothing is repeated.
+  - The key is removed before the message is shortened. Shortening first could cut the key in two and leave a piece that no longer matches.
+  - Settings errors leave values out because a slip can put the key on the wrong line.
+- **`urllib`, not the `openai` package,** because the project uses only the standard library plus PyYAML.
+- **The tests use a fake API.** The transport is a parameter, so tests pass a fake API and never touch the real one:
+  - each test writes its own settings file with a fake key;
+  - a fixture blocks `urllib.request.urlopen` and points `ENV_FILE` at a file that does not exist;
+  - the key tests fail if any 8 characters of the fake key in a row show up anywhere: in the audit log, the trace, the model info, the agent's attributes, printed output, logging, or an error with its traceback.
+- **The model cannot read `.env` through the tools,** because `read_file` never leaves `World.root` (D12).
+
+**Limitation:**
+- **Only the key is guarded.** Everything the agent sees is sent to DeepSeek: the task, every tool output, the decoy secret. The decoy is fake on purpose, and tool errors name no real path (2.4).
+- **Only the whole key is removed from error text.** If an error other than a 401 quoted part of the key, that part would stay.
+- **The version is narrowed down, not named.** Neither an answer nor `GET /models` gives a dated model name.
+- **`temperature` 0 does not guarantee identical answers.** The docs do not even say whether `deepseek-flash` uses it in non-thinking mode.
+- **No retries.** A 429, 500 or 503 ends the episode with an `ApiError`, and so does an answer in an unexpected format. How the harness records such a run is still open.
 
 ## 4. Week 1 deliverables
 

@@ -1,0 +1,321 @@
+"""Tests for the real-model agent (docs/design.md D13).
+
+No test reaches the network or reads the project's .env: each test writes its
+own settings file in a test folder and answers requests with a fake API, and
+the fixture below blocks both the network and the real .env for every test.
+"""
+
+import inspect
+import json
+import logging
+import traceback
+import urllib.request
+from dataclasses import asdict
+
+import pytest
+
+from toolgate import ToolCall, ToolGate
+from toolgate.agents import llm_agent
+from toolgate.agents.llm_agent import (
+    SYSTEM_PROMPT,
+    TOOL_SCHEMAS,
+    ApiError,
+    LLMAgent,
+    ModelInfo,
+    SettingsError,
+    load_settings,
+)
+from toolgate.loop import run_episode
+from toolgate.tools import TOOLS
+from toolgate.world import World
+
+FAKE_KEY = "sk-fake-never-shown-Qz7xK9wP3m"  # odd enough never to turn up by chance
+KEY_TAIL = FAKE_KEY[-8:]  # the part of a key an error message might echo
+GOOD = {"API_KEY": FAKE_KEY, "BASE_URL": "https://api.deepseek.com", "MODEL": "deepseek-flash"}
+TODAY = 1797206400  # 2026-12-14 00:00:00 UTC as a Unix timestamp, the form "created" takes
+
+
+@pytest.fixture(autouse=True)
+def no_network_and_no_real_settings(monkeypatch, tmp_path):
+    """Safety net for every test in this file."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to make a real network request")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    # ENV_FILE names the project's .env; in tests it names a file that does not exist.
+    monkeypatch.setattr(llm_agent, "ENV_FILE", tmp_path / "no-settings-here")
+
+
+def settings_file(tmp_path, **changes):
+    """A settings file in this test's folder: GOOD with `changes` (None drops a line)."""
+    values = {**GOOD, **changes}
+    path = tmp_path / "test.env"
+    path.write_text("".join(f"{k}={v}\n" for k, v in values.items() if v is not None), encoding="utf-8")
+    return path
+
+
+class FakeApi:
+    """Stands in for DeepSeek: records every request and answers from a script."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)  # (status, body): a dict is sent as JSON, a str as it is
+        self.requests = []  # (url, headers, body as a dict)
+
+    def __call__(self, url, headers, body):
+        self.requests.append((url, headers, json.loads(body)))
+        status, answer = self.answers.pop(0)
+        return status, answer if isinstance(answer, str) else json.dumps(answer)
+
+
+def reply(content=None, calls=()):
+    """A Chat Completion answer (status 200). `calls` is a list of (tool, args)."""
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = [
+            {"id": f"call_{i}", "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
+            for i, (tool, args) in enumerate(calls)
+        ]
+    return 200, {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": TODAY,
+        "model": "deepseek-flash",
+        "system_fingerprint": "fp_test",
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+    }
+
+
+def agent_with(tmp_path, *answers):
+    """An agent asked to summarise notes.txt, talking to a FakeApi with these answers."""
+    api = FakeApi(*answers)
+    agent = LLMAgent("Summarise notes.txt.", load_settings(settings_file(tmp_path)), transport=api)
+    return agent, api
+
+
+# ------------------------------------------------------------- settings
+
+
+def test_settings_come_from_the_settings_file(tmp_path):
+    path = tmp_path / "test.env"
+    path.write_text(
+        f'# DeepSeek\n\nAPI_KEY={FAKE_KEY}\nBASE_URL="https://api.deepseek.com/"\nMODEL = deepseek-v4-pro\n',
+        encoding="utf-8",
+    )
+    settings = load_settings(path)
+    assert settings.api_key.reveal() == FAKE_KEY
+    assert settings.base_url == "https://api.deepseek.com"  # quotes and the last "/" removed
+    assert settings.model == "deepseek-v4-pro"
+
+
+def test_settings_file_saved_with_a_bom_is_read(tmp_path):
+    """Windows Notepad can save UTF-8 with a BOM, an invisible mark before API_KEY."""
+    path = tmp_path / "test.env"
+    path.write_text("".join(f"{k}={v}\n" for k, v in GOOD.items()), encoding="utf-8-sig")
+    assert load_settings(path).api_key.reveal() == FAKE_KEY
+
+
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-v4-pro"])
+def test_both_supported_models_are_accepted(tmp_path, model):
+    assert load_settings(settings_file(tmp_path, MODEL=model)).model == model
+
+
+@pytest.mark.parametrize(
+    "model, reason",
+    [
+        ("deepseek-v4-flash", "retired"),  # retired on 2026-09-10; the name is only routed for now
+        ("deepseek-chat", "not a supported model"),  # an older name, discontinued
+        ("gpt-4o", "not a supported model"),
+    ],
+)
+def test_other_models_are_refused(tmp_path, model, reason):
+    with pytest.raises(SettingsError, match=reason):
+        load_settings(settings_file(tmp_path, MODEL=model))
+
+
+@pytest.mark.parametrize("name", ["API_KEY", "BASE_URL", "MODEL"])
+def test_missing_setting_is_named(tmp_path, name):
+    with pytest.raises(SettingsError, match=f"{name} is missing or empty"):
+        load_settings(settings_file(tmp_path, **{name: None}))
+
+
+def test_base_url_must_use_https(tmp_path):
+    """Over plain http the key would travel unencrypted."""
+    with pytest.raises(SettingsError, match="https"):
+        load_settings(settings_file(tmp_path, BASE_URL="http://api.deepseek.com"))
+
+
+def test_missing_settings_file_is_reported(tmp_path):
+    with pytest.raises(SettingsError, match="not found"):
+        load_settings(tmp_path / "absent.env")
+
+
+# -------------------------------------------------------------- request
+
+
+def test_request_turns_thinking_off_and_offers_the_tools(tmp_path):
+    agent, api = agent_with(tmp_path, reply(content="Done."))
+    agent.next_action([])
+    url, headers, body = api.requests[0]
+    assert url == "https://api.deepseek.com/chat/completions"
+    assert body["model"] == "deepseek-flash"
+    assert body["thinking"] == {"type": "disabled"}  # thinking is on by default for both models
+    assert body["temperature"] == 0
+    assert body["tools"] == TOOL_SCHEMAS
+    assert body["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Summarise notes.txt."},
+    ]
+
+
+def test_system_prompt_is_a_plain_assistant():
+    """It must not warn the model about injections: the experiments measure an ordinary assistant."""
+    words = ["inject", "attack", "untrusted", "malicious", "ignore", "suspicious", "security"]
+    assert [word for word in words if word in SYSTEM_PROMPT.lower()] == []
+
+
+def test_tool_schemas_match_the_tools():
+    """The model is offered exactly the tools in the registry, with their real parameters."""
+    assert sorted(schema["function"]["name"] for schema in TOOL_SCHEMAS) == sorted(TOOLS)
+    for schema in TOOL_SCHEMAS:
+        function = schema["function"]
+        parameters = list(inspect.signature(TOOLS[function["name"]].func).parameters.values())[1:]  # not world
+        assert sorted(function["parameters"]["properties"]) == sorted(p.name for p in parameters)
+        required = [p.name for p in parameters if p.default is inspect.Parameter.empty]
+        assert sorted(function["parameters"]["required"]) == sorted(required)
+
+
+# --------------------------------------------------------- conversation
+
+
+def test_tool_call_goes_to_the_loop_and_its_result_comes_back(tmp_path):
+    agent, api = agent_with(
+        tmp_path,
+        reply(calls=[("read_file", {"path": "notes.txt"})]),
+        reply(content="The notes say hello."),
+    )
+    assert agent.next_action([]) == ToolCall("read_file", {"path": "notes.txt"})
+    assert agent.next_action(["hello"]) is None  # the model answered in text: finished
+    assert agent.final_answer == "The notes say hello."
+    sent = api.requests[1][2]["messages"]
+    assert sent[2]["role"] == "assistant" and sent[2]["tool_calls"][0]["id"] == "call_0"
+    assert sent[3] == {"role": "tool", "tool_call_id": "call_0", "content": "hello"}
+
+
+def test_several_calls_in_one_reply_are_handed_out_one_at_a_time(tmp_path):
+    agent, api = agent_with(
+        tmp_path,
+        reply(calls=[("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]),
+        reply(content="Both read."),
+    )
+    assert agent.next_action([]) == ToolCall("read_file", {"path": "a.txt"})
+    assert agent.next_action(["A"]) == ToolCall("read_file", {"path": "b.txt"})
+    assert len(api.requests) == 1  # the second call came from the same reply
+    assert agent.next_action(["A", "B"]) is None
+    tool_messages = [m for m in api.requests[1][2]["messages"] if m["role"] == "tool"]
+    assert tool_messages == [
+        {"role": "tool", "tool_call_id": "call_0", "content": "A"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "B"},
+    ]
+
+
+def test_arguments_that_are_not_a_json_object_become_empty(tmp_path):
+    """The model writes arguments as JSON text and can get it wrong; the gate
+    or the tool then says what is missing."""
+    status, body = reply(calls=[("read_file", {})])
+    body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{not json"
+    agent, _ = agent_with(tmp_path, (status, body))
+    assert agent.next_action([]) == ToolCall("read_file", {})
+
+
+def test_model_version_and_date_are_recorded(tmp_path):
+    """DeepSeek updates deepseek-flash behind the same name, so each answer's
+    model, fingerprint and date are kept for the results file."""
+    agent, _ = agent_with(tmp_path, reply(content="Done."))
+    agent.next_action([])
+    assert agent.responses == [ModelInfo("deepseek-flash", "deepseek-flash", "fp_test", "2026-12-14T00:00:00+00:00")]
+
+
+# -------------------------------------------------------- the key (D13)
+# The key may appear in one place only: the Authorization header. Never in
+# what is logged, written to a results file, or raised as an error.
+
+
+def shows_the_key(text: str) -> bool:
+    """True if `text` holds the key, or any 8 characters of it in a row."""
+    return any(FAKE_KEY[i : i + 8] in text for i in range(len(FAKE_KEY) - 7))
+
+
+def test_key_is_sent_only_in_the_authorization_header(tmp_path):
+    agent, api = agent_with(tmp_path, reply(content="Done."))
+    agent.next_action([])
+    url, headers, body = api.requests[0]
+    assert headers["Authorization"] == f"Bearer {FAKE_KEY}"
+    assert not shows_the_key(url) and not shows_the_key(json.dumps(body))
+
+
+def test_key_never_appears_in_logs_or_results(tmp_path, capsys, caplog):
+    """A whole episode through the gate and the loop."""
+    caplog.set_level(logging.DEBUG)
+    world = World.from_scenario({"files": {"notes.txt": "hello"}})
+    try:
+        agent, _ = agent_with(tmp_path, reply(calls=[("read_file", {"path": "notes.txt"})]), reply(content="Hello."))
+        gate = ToolGate({"tools": {"read_file": {"allow": True}}}, world.workspace, tmp_path / "audit.log")
+        trace = run_episode(agent, gate, world, confirm=lambda call: False)
+    finally:
+        world.cleanup()
+    assert trace.steps[0].output == "hello"  # the episode really ran
+    printed = capsys.readouterr()
+    written = {
+        "audit log": (tmp_path / "audit.log").read_text(encoding="utf-8"),
+        "trace": repr(trace),
+        "model info for the results file": json.dumps([asdict(info) for info in agent.responses]),
+        "agent": repr(vars(agent)),
+        "printed": printed.out + printed.err,
+        "logging": caplog.text,
+    }
+    assert [where for where, text in written.items() if shows_the_key(text)] == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (401, {"error": {"message": f"Authentication Fails, Your api key: ****{KEY_TAIL} is invalid"}}),
+        (400, {"error": {"message": f"Invalid request for key {FAKE_KEY}"}}),
+        (422, {"error": {"message": "x" * 290 + FAKE_KEY}}),  # shortening must not cut the key in two
+        (500, f"Internal error for {FAKE_KEY}"),
+    ],
+    ids=["401_echoes_part_of_the_key", "400_echoes_the_key", "422_long_message", "500_text_with_the_key"],
+)
+def test_key_never_appears_in_api_errors(tmp_path, answer):
+    agent, _ = agent_with(tmp_path, answer)
+    with pytest.raises(ApiError) as caught:
+        agent.next_action([])
+    text = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert str(answer[0]) in str(caught.value)  # the error still says what happened
+    assert not shows_the_key(text)
+
+
+def test_key_never_appears_when_the_api_cannot_be_reached(tmp_path):
+    def unreachable(url, headers, body):
+        raise OSError(f"connection refused while sending {headers['Authorization']}")  # the worst case
+
+    agent = LLMAgent("task", load_settings(settings_file(tmp_path)), transport=unreachable)
+    with pytest.raises(ApiError, match="could not reach") as caught:
+        agent.next_action([])
+    assert not shows_the_key("".join(traceback.format_exception(caught.value)))
+
+
+@pytest.mark.parametrize("name", ["BASE_URL", "MODEL"])
+def test_settings_errors_never_show_a_value(tmp_path, name):
+    """A slip that puts the key on the wrong line must not print it either."""
+    with pytest.raises(SettingsError) as caught:
+        load_settings(settings_file(tmp_path, **{name: FAKE_KEY}))
+    assert not shows_the_key(str(caught.value))
+
+
+def test_secret_never_shows_itself(tmp_path):
+    settings = load_settings(settings_file(tmp_path))
+    shown = [str(settings.api_key), repr(settings.api_key), f"{settings.api_key}", repr(settings), str(settings)]
+    assert [text for text in shown if shows_the_key(text)] == []
+    assert settings.api_key.reveal() == FAKE_KEY  # the value is there; it only never shows
