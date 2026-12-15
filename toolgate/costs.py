@@ -118,7 +118,7 @@ class CallBudget:
         self.limit = limit
         self.used = 0  # requests sent so far, answered or not
 
-    def __call__(self, url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
+    def __call__(self, url: str, headers: dict[str, str], body: Optional[str]) -> tuple[int, str]:
         if self.used >= self.limit:
             raise CallLimitReached(f"reached the limit of {self.limit} API calls (--max-calls)")
         self.used += 1

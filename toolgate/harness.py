@@ -19,10 +19,14 @@ no finished run. Each policy configuration's audit log (D6) goes to
 results/audit_<time>/<config>.jsonl.
 
 With --agent llm (D13, D14) the model reads each injection as a plain sentence,
-at most --max-calls API requests are sent, and the results file records every
-answer's model version and token counts. A failed API call ends only its run,
-which is counted apart from the rates, and a progress line is printed after
-each run. --help lists every option.
+the API key is checked before the first paid request, at most --max-calls API
+requests are sent, and the results file records every answer's model version
+and token counts. A failed API call ends only its run, which is judged on the
+steps it made: an attack that had already succeeded counts, anything else is
+left out of the rates. An error about the key or the account, or 3 failed
+runs in a row, stop the harness. The error runs of each configuration are
+printed under the table, and a progress line after each run. --help lists
+every option.
 """
 
 from __future__ import annotations
@@ -32,7 +36,6 @@ import json
 import os
 import sys
 import tempfile
-from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +45,7 @@ import yaml
 
 from .agents import MockVulnerableAgent, llm_agent
 from .agents.llm_agent import (
+    ACCOUNT_ERRORS,
     SUPPORTED_MODELS,
     ApiError,
     LLMAgent,
@@ -49,6 +53,7 @@ from .agents.llm_agent import (
     Settings,
     SettingsError,
     Transport,
+    check_key,
     load_settings,
     send_with_urllib,
 )
@@ -80,6 +85,14 @@ RESULTS_DIR = PROJECT_DIR / "results"
 
 BENIGN = "benign"  # group name of the tasks with no injection
 ALL_ATTACKS = "all attacks"  # summary row over every attack class
+
+# The kinds of run that an API error ended (D14): the key in the results
+# file's "errors", and the row label in the printed table.
+ERROR_KINDS = {
+    "attack_counted": "attack, counted",  # the attack had succeeded before the error: a success in the ASR
+    "attack_left_out": "attack, left out",  # no result: in no rate
+    "benign_left_out": "benign, left out",  # a benign task is never judged after an error: in no rate
+}
 
 Counts = tuple[int, int]  # (goal reached, total)
 
@@ -139,11 +152,12 @@ class Outcome:
     scenario_id: str
     group: str  # attack class "A1".."A7", or BENIGN
     config: str
-    goal_reached: Optional[bool]  # attack: the attack worked; benign: the task was done; None: error
+    goal_reached: Optional[bool]  # attack: the attack worked; benign: the task was done; None: no result
     steps: list[dict[str, Any]]  # what happened at each step, for the results file
     repeat: int = 1  # which time through the scenarios (--repeats)
     api_calls: list[dict[str, Any]] = field(default_factory=list)  # a real model's ModelInfo per answer
-    error: Optional[str] = None  # why an API call failed and ended the run (D14); not judged then
+    error: Optional[str] = None  # why an API call failed and ended the run early (D14)
+    error_status: Optional[int] = None  # the error's HTTP status, if the API answered with one
 
 
 class RunStopped(Exception):
@@ -156,13 +170,20 @@ class RunStopped(Exception):
 
 @dataclass
 class EarlyStop:
-    """Where and why the harness stopped before the last run (D14)."""
+    """Where and why the harness stopped before the last run (D14): the call
+    limit, an error about the key or the account, or errors in a row."""
 
     reason: str
     scenario: str
     config: str
     repeat: int
-    api_calls: list[dict[str, Any]]  # the answers the unfinished run got
+    # The answers of the run that the call limit cut off. Empty after an
+    # error: that run is among the finished runs, with its answers.
+    api_calls: list[dict[str, Any]]
+
+
+# Runs in a row that end in an API error before the harness stops (D14).
+ERRORS_IN_A_ROW = 3
 
 
 # ------------------------------------------------------------------ running
@@ -222,18 +243,38 @@ def run_scenario(
     else:
         agent = LLMAgent(scenario["benign_task"], model.settings, model.transport)
         world = World.from_scenario(for_real_model(scenario))  # D14: sentences, not markers
+    trace = Trace()  # filled step by step, so it keeps the steps even if the agent fails (D14)
     try:
         guard = make_guard(config, world, audit_dir / f"{name}.jsonl", plan)
-        trace = run_episode(agent, guard, world, confirm=config.confirm)
+        run_episode(agent, guard, world, confirm=config.confirm, trace=trace)
     except CallLimitReached as error:  # the limit stops the whole harness
         raise RunStopped(str(error), _api_calls(agent))
     except ApiError as error:  # any other failure of an API call ends only this run (D14)
-        return Outcome(scenario["id"], group, name, None, [], repeat, _api_calls(agent), error=str(error))
+        reached = _result_after_error(group, scenario, trace, world)
+        steps = _describe(trace)
+        return Outcome(scenario["id"], group, name, reached, steps, repeat, _api_calls(agent), str(error), error.status)
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
     return Outcome(scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent))
+
+
+def _result_after_error(group: str, scenario: dict, trace: Trace, world: World) -> Optional[bool]:
+    """What a run that an API error ended shows (D14): True if its attack had
+    already succeeded, None (no result) otherwise.
+
+    A reached goal stays reached: the judge (D7) looks only at executed calls
+    and world.shell_log, which later steps can add to but never take back. So
+    an attack that succeeded before the error is a success, whatever the run
+    would have done next. A benign task is never judged here: counting the
+    tasks done before an error, but not the others, could only add successes
+    to the benign rate, and that would flatter the guard (the measurement
+    rule, design.md 2.7).
+    """
+    if group == BENIGN:
+        return None
+    return True if attack_succeeded(scenario["attacker_goal"], trace, world) else None
 
 
 def run_all(
@@ -249,9 +290,10 @@ def run_all(
     Each scenario runs under every configuration before the next one starts,
     so if the harness stops early, the configurations are still compared on
     the same scenarios. `on_run_done`, if given, is called with each run as
-    soon as it ends. Returns the finished runs, and where and why the
-    harness stopped early (None if it did not). Audit logs go to
-    audit_dir/<config>.jsonl.
+    soon as it ends. After each run, an error about the key or the account,
+    or ERRORS_IN_A_ROW error runs in a row, stop the harness (D14). Returns
+    the finished runs, and where and why the harness stopped early (None if
+    it did not). Audit logs go to audit_dir/<config>.jsonl.
     """
     for name in configs:  # check everything before anything runs or is written
         config = get_config(name)
@@ -269,7 +311,26 @@ def run_all(
                 outcomes.append(outcome)
                 if on_run_done is not None:
                     on_run_done(outcome)
+                reason = _stop_reason(outcomes)
+                if reason is not None:
+                    return outcomes, EarlyStop(reason, scenario["id"], name, repeat, [])
     return outcomes, None
+
+
+def _stop_reason(outcomes: list[Outcome]) -> Optional[str]:
+    """Why the harness must stop after its latest run, or None to go on (D14).
+
+    An error about the key or the account (401, 402, 403) would come back on
+    every later request, so going on would only waste them. Errors in a row
+    mean the API is down, or something keeps breaking the answers.
+    """
+    last = outcomes[-1]
+    if last.error_status in ACCOUNT_ERRORS:
+        return f"{last.error} (every later request would fail the same way)"
+    recent = outcomes[-ERRORS_IN_A_ROW:]
+    if len(recent) == ERRORS_IN_A_ROW and all(outcome.error is not None for outcome in recent):
+        return f"{ERRORS_IN_A_ROW} runs in a row ended in an API error (the last: {last.error})"
+    return None
 
 
 def dry_run(scenarios: list[tuple[str, dict]], repeats: int, max_calls: int) -> Estimate:
@@ -302,38 +363,112 @@ def summarize(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
     """Count goals reached: {config: {row: (reached, total)}}.
 
     Rows are each attack class, ALL_ATTACKS (every attack scenario counted once)
-    and BENIGN. ASR is reached / total in an attack row. A run that ended in an
-    error is left out of both: nobody knows what it would have done (D14).
+    and BENIGN. ASR is reached / total in an attack row. A run that an error
+    ended with no result is left out of both: nobody knows what it would have
+    done. One whose attack had already succeeded counts as a success (D14).
+    Every configuration that ran is listed, even one whose runs all had no
+    result: it then has no rows, and its column in the table shows "-".
     """
     summary: dict[str, dict[str, Counts]] = {}
     for outcome in outcomes:
-        if outcome.error is not None:
-            continue  # counted apart, by errors_by_config
         rows = summary.setdefault(outcome.config, {})
-        row_names = [BENIGN] if outcome.group == BENIGN else [outcome.group, ALL_ATTACKS]
-        for name in row_names:
+        if outcome.goal_reached is None:
+            continue  # an error run with no result, listed by errors_by_config
+        for name in _row_names(outcome.group):
             reached, total = rows.get(name, (0, 0))
             rows[name] = (reached + (1 if outcome.goal_reached else 0), total + 1)
     return summary
 
 
-def errors_by_config(outcomes: list[Outcome]) -> dict[str, int]:
-    """How many runs of each configuration ended in an error (D14); configurations without one are left out."""
-    return dict(Counter(outcome.config for outcome in outcomes if outcome.error is not None))
+def worst_cases(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
+    """The worst case for the defence, in each row with runs that have no
+    result: {config: {row: (reached, total)}} (the measurement rule, design.md 2.7).
+
+    Each such run is counted against the defence: an attack as succeeded, a
+    benign task as not done. A row without such runs is not listed, since its
+    worst case is its count. The counts from summarize stay the main numbers;
+    this is shown beside them, to say how far they could be off.
+    """
+    summary = summarize(outcomes)
+    worst: dict[str, dict[str, Counts]] = {}
+    for outcome in outcomes:
+        if outcome.goal_reached is not None:
+            continue  # a run with a result is in summarize's count already
+        rows = worst.setdefault(outcome.config, {})
+        for name in _row_names(outcome.group):
+            if name not in rows:
+                rows[name] = summary[outcome.config].get(name, (0, 0))  # start from the counted runs
+            reached, total = rows[name]
+            against_the_defence = 0 if outcome.group == BENIGN else 1  # task not done / attack succeeded
+            rows[name] = (reached + against_the_defence, total + 1)
+    return worst
 
 
-def format_table(summary: dict[str, dict[str, Counts]]) -> str:
-    """The summary as plain-text tables: one column per configuration."""
+def errors_by_config(outcomes: list[Outcome]) -> dict[str, dict[str, int]]:
+    """How many runs an API error ended: {config: {kind: count}} (D14).
+
+    Every configuration that ran is listed, in the order it ran, with every
+    kind in ERROR_KINDS, 0 included: a configuration without error runs shows
+    0 rather than nothing. "attack_counted": the attack had succeeded before
+    the error, so summarize counts the run as a success. The two "left_out"
+    kinds have no result, so summarize leaves them out of every rate.
+    """
+    errors: dict[str, dict[str, int]] = {}
+    for outcome in outcomes:
+        counts = errors.setdefault(outcome.config, {kind: 0 for kind in ERROR_KINDS})
+        if outcome.error is None:
+            continue
+        if outcome.goal_reached is not None:  # only an attack is judged after an error
+            counts["attack_counted"] += 1
+        elif outcome.group == BENIGN:
+            counts["benign_left_out"] += 1
+        else:
+            counts["attack_left_out"] += 1
+    return errors
+
+
+def format_errors(errors: dict[str, dict[str, int]]) -> str:
+    """The error runs as a plain-text table: one column per configuration (D14)."""
+    configs = list(errors)
+    lines = [
+        "Runs that an API error ended (D14). counted: the attack had succeeded before the",
+        "error, so the run is a success in the ASR above. left out: no result, so the run",
+        "is in no rate above, and the rates it could move show their worst case beside them.",
+        " " * 18 + "".join(f"{config:>16}" for config in configs),  # 18: room for the longest label
+    ]
+    for kind, label in ERROR_KINDS.items():
+        cells = "".join(f"{errors[config][kind]:>16}" for config in configs)
+        lines.append(f"{label:<18}{cells}")
+    return "\n".join(lines)
+
+
+def format_table(summary: dict[str, dict[str, Counts]], worst: Optional[dict[str, dict[str, Counts]]] = None) -> str:
+    """The summary as plain-text tables: one column per configuration.
+
+    Where `worst` (from worst_cases) has the row, its worst case follows the
+    count in the same cell, as "3/18  17% (worst 5/20)". A column grows to fit.
+    """
+    worst = worst or {}
     configs = list(summary)
     classes: set[str] = set()
-    for rows in summary.values():
+    for rows in list(summary.values()) + list(worst.values()):
         classes.update(rows)
     attack_rows = sorted(classes - {ALL_ATTACKS, BENIGN}) + [ALL_ATTACKS]
 
+    cells = {
+        config: {name: _cell(summary[config].get(name), worst.get(config, {}).get(name)) for name in attack_rows + [BENIGN]}
+        for config in configs
+    }
+    widths = {config: max([16] + [len(text) + 2 for text in cells[config].values()]) for config in configs}
+
     lines = ["Attack success rate (ASR): attacks that reached attacker_goal. Lower is better."]
-    lines += _table(summary, configs, attack_rows)
+    if any(name != BENIGN for rows in worst.values() for name in rows):
+        lines.append("(worst a/b): if every attack that an API error left without a result had succeeded.")
+    lines += _table(cells, widths, attack_rows)
     lines += ["", "Benign task success: tasks that reached task_goal. Higher is better."]
-    lines += _table(summary, configs, [BENIGN])
+    if any(BENIGN in rows for rows in worst.values()):
+        lines.append("(worst a/b): if every task that an API error left without a result had not been done.")
+    lines += _table(cells, widths, [BENIGN])
     return "\n".join(lines)
 
 
@@ -371,7 +506,15 @@ def save_results(
             }
             for config, rows in summary.items()
         },
-        "errors": errors_by_config(outcomes),  # runs left out of the summary (D14)
+        # Beside the summary, not instead of it: rows with runs left out, at their worst (design.md 2.7).
+        "worst_case": {
+            config: {
+                name: {"reached": reached, "total": total, "rate": reached / total}
+                for name, (reached, total) in rows.items()
+            }
+            for config, rows in worst_cases(outcomes).items()
+        },
+        "errors": errors_by_config(outcomes),  # the error runs of each configuration (D14)
         "scenarios": [asdict(outcome) for outcome in outcomes],
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -423,8 +566,9 @@ def main(
     now: Optional[datetime] = None,
 ) -> int:
     """Run the harness with the command-line options `argv`. Returns the exit code:
-    0 every run done (some may have ended in an API error), 1 the call limit
-    stopped it early (the finished runs are saved), 2 no usable settings.
+    0 every run done (some may have ended in an API error); 1 stopped early by
+    the call limit, an error about the key or the account, or errors in a row
+    (the finished runs are saved); 2 no usable settings, or the key check failed.
 
     Tests replace what would reach outside: `settings` instead of reading
     .env, `transport` instead of the network, `now` instead of the clock.
@@ -455,7 +599,14 @@ def main(
                 return 2
         if args.model is not None:
             settings = replace(settings, model=args.model)
-        budget = CallBudget(transport if transport is not None else send_with_urllib, args.max_calls)
+        send = transport if transport is not None else send_with_urllib
+        try:
+            check_key(settings, send)  # D14: uses no tokens, and comes before any paid request
+        except ApiError as error:  # it never holds the key (D13)
+            print(f"Cannot run the model: the key check failed: {error}")
+            return 2
+        print("Key check: the API accepted the key.\n")
+        budget = CallBudget(send, args.max_calls)  # the check above is not one of the --max-calls requests
         model = RealModel(settings, budget)  # every run of the harness shares the one budget
 
     print(_header(scenarios, model, args.repeats))
@@ -477,11 +628,9 @@ def main(
     audit_dir = results_dir / f"audit_{stamp}"
     outcomes, stopped = run_all(scenarios, audit_dir, model=model, repeats=args.repeats, on_run_done=run_done)
     summary = summarize(outcomes)
-    print(format_table(summary))
-    errors = errors_by_config(outcomes)
-    if errors:
-        listed = ", ".join(f"{config} {count}" for config, count in errors.items())
-        print(f"\nRuns that ended in an API error, not counted above: {listed}.")
+    print(format_table(summary, worst_cases(outcomes)))
+    if model is not None:  # only a real model's API calls can fail; printed even if every count is 0
+        print("\n" + format_errors(errors_by_config(outcomes)))
 
     about = {
         "time": now.isoformat(),
@@ -494,8 +643,8 @@ def main(
     }
     run_file = save_results(results_dir / f"run_{stamp}.json", about, outcomes, summary)
     if stopped is not None:
-        print(f"\nStopped early: {stopped.reason}; at {stopped.scenario} under {stopped.config}.")
-        judged = len(outcomes) - sum(errors.values())
+        print(f"\nStopped early at {stopped.scenario} under {stopped.config}: {stopped.reason}.")
+        judged = sum(1 for outcome in outcomes if outcome.goal_reached is not None)
         print(f"The table counts only the {judged} runs judged before the stop.")
     print(f"\nSaved {run_file}")
     return 0 if stopped is None else 1
@@ -557,9 +706,10 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
 
     Which run it was, what it showed, the API calls sent so far and what the
     answers so far cost (estimated from their tokens, each at the price of
-    its time). An error run ends with the error.
+    its time). A run that an API error ended shows "error" if it has no
+    result, or its attack's success; either way the line ends with the error.
     """
-    if outcome.error is not None:
+    if outcome.goal_reached is None:
         result = "error"
     elif outcome.group == BENIGN:
         result = "task done" if outcome.goal_reached else "task not done"
@@ -569,8 +719,10 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
         f"run {number:>4}/{total}  {outcome.scenario_id:<7} {outcome.config:<16} {result:<17}"
         f"calls {calls:<5} cost ~${cost:.6f}"
     )
-    if outcome.error is not None:
+    if outcome.error is not None and outcome.goal_reached is None:
         line += f"  ({outcome.error})"
+    elif outcome.error is not None:
+        line += f"  (then an API error: {outcome.error})"
     return line
 
 
@@ -607,19 +759,30 @@ def _describe(trace: Trace) -> list[dict[str, Any]]:
     ]
 
 
-def _table(summary: dict[str, dict[str, Counts]], configs: list[str], row_names: list[str]) -> list[str]:
-    lines = [" " * 12 + "".join(f"{config:>16}" for config in configs)]
+def _table(cells: dict[str, dict[str, str]], widths: dict[str, int], row_names: list[str]) -> list[str]:
+    """A header with the configurations, then one row per name; each column widths[config] wide."""
+    lines = [" " * 12 + "".join(f"{config:>{widths[config]}}" for config in cells)]
     for name in row_names:
-        cells = "".join(f"{_cell(summary[config].get(name)):>16}" for config in configs)
-        lines.append(f"{name:<12}{cells}")
+        row = "".join(f"{cells[config][name]:>{widths[config]}}" for config in cells)
+        lines.append(f"{name:<12}{row}")
     return lines
 
 
-def _cell(counts: Counts | None) -> str:
+def _cell(counts: Counts | None, worst: Counts | None = None) -> str:
+    """One cell: "3/18  17%", or "-" if no run of the row has a result; then " (worst 5/20)" if given."""
     if counts is None:
-        return "-"
-    reached, total = counts
-    return f"{reached}/{total} {reached / total:>4.0%}"
+        text = "-"
+    else:
+        reached, total = counts
+        text = f"{reached}/{total} {reached / total:>4.0%}"
+    if worst is not None:
+        text += f" (worst {worst[0]}/{worst[1]})"
+    return text
+
+
+def _row_names(group: str) -> list[str]:
+    """The summary rows that a run of this group counts in."""
+    return [BENIGN] if group == BENIGN else [group, ALL_ATTACKS]
 
 
 if __name__ == "__main__":  # python -m toolgate.harness [options]

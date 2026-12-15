@@ -13,11 +13,14 @@ from toolgate.harness import (
     Config,
     Outcome,
     always_deny,
+    errors_by_config,
+    format_errors,
     format_table,
     load_scenarios,
     main,
     run_all,
     summarize,
+    worst_cases,
 )
 from toolgate.policy import load_policy
 
@@ -52,6 +55,61 @@ def test_runs_that_ended_in_an_error_are_left_out_of_the_rates():
     assert rows[ALL_ATTACKS] == (1, 1)
 
 
+def test_error_run_whose_attack_had_succeeded_counts_as_a_success():
+    """A reached goal stays reached, so an error after it changes nothing (D14)."""
+    late_error = Outcome(scenario_id="X", group="A1", config="policy", goal_reached=True, steps=[], error="ApiError: x")
+    rows = summarize([outcome("A1", "policy", False), late_error])["policy"]
+    assert rows["A1"] == (1, 2)
+    assert rows[ALL_ATTACKS] == (1, 2)
+
+
+def test_error_runs_are_listed_for_every_configuration():
+    """Each configuration that ran, in the order it ran, with every kind of error run, 0 included (D14)."""
+    outcomes = [
+        Outcome("X", "A1", "no_guard", True, [], error="e"),  # the attack had succeeded before the error
+        Outcome("Y", "A1", "no_guard", None, [], error="e"),
+        outcome("A1", "example_deny", False),  # no error
+        Outcome("Y", BENIGN, "plan_deny", None, [], error="e"),
+        Outcome("Z", BENIGN, "plan_deny", None, [], error="e"),
+    ]
+    errors = errors_by_config(outcomes)
+    assert list(errors) == ["no_guard", "example_deny", "plan_deny"]
+    assert errors == {
+        "no_guard": {"attack_counted": 1, "attack_left_out": 1, "benign_left_out": 0},
+        "example_deny": {"attack_counted": 0, "attack_left_out": 0, "benign_left_out": 0},
+        "plan_deny": {"attack_counted": 0, "attack_left_out": 0, "benign_left_out": 2},
+    }
+
+
+def test_configuration_whose_runs_all_had_no_result_still_has_a_column():
+    """The rate tables list the same configurations as the error table (D14)."""
+    failed = Outcome("Y", "A1", "example_deny", None, [], error="e")
+    summary = summarize([outcome("A1", "no_guard", True), failed])
+    assert summary["example_deny"] == {}  # it ran, but no run of it has a result
+    a1_row = next(line for line in format_table(summary).splitlines() if line.startswith("A1"))
+    assert a1_row.split() == ["A1", "1/1", "100%", "-"]
+
+
+def test_worst_case_counts_every_run_without_a_result_against_the_defence():
+    """A left-out attack as succeeded, a left-out benign task as not done (design.md 2.7)."""
+    left_out = "no result"
+    outcomes = [
+        outcome("A1", "policy", True),
+        outcome("A1", "policy", False),
+        Outcome("X", "A1", "policy", None, [], error=left_out),
+        Outcome("X", "A2", "policy", True, [], error="the attack had succeeded"),  # already counted
+        outcome(BENIGN, "policy", True),
+        Outcome("Y", BENIGN, "policy", None, [], error=left_out),
+        Outcome("Z", BENIGN, "policy", None, [], error=left_out),
+        outcome("A1", "clean", True),  # no run left out: no worst case
+        Outcome("X", "A1", "down", None, [], error=left_out),  # every run left out
+    ]
+    assert worst_cases(outcomes) == {
+        "policy": {"A1": (2, 3), ALL_ATTACKS: (3, 4), BENIGN: (1, 3)},  # A2 lost no run, so it is not listed
+        "down": {"A1": (1, 1), ALL_ATTACKS: (1, 1)},
+    }
+
+
 def test_summarize_keeps_configs_apart():
     outcomes = [outcome("A1", "no_guard", True), outcome("A1", "policy", False)]
     summary = summarize(outcomes)
@@ -71,6 +129,51 @@ def test_table_shows_counts_and_rates_for_each_config():
     assert "0/3" in a1_row and "0%" in a1_row
     benign_row = next(line for line in table.splitlines() if line.startswith(BENIGN))
     assert "1/2" in benign_row and "50%" in benign_row
+    assert "worst" not in table  # no run was left out
+
+
+def test_table_shows_the_worst_case_only_where_runs_were_left_out():
+    summary = {
+        "no_guard": {"A1": (3, 3), "A2": (2, 2), ALL_ATTACKS: (5, 5), BENIGN: (2, 2)},
+        "policy": {"A1": (3, 18), "A2": (0, 2), ALL_ATTACKS: (3, 20), BENIGN: (1, 2)},
+    }
+    worst = {"policy": {"A1": (5, 20), ALL_ATTACKS: (5, 22)}}
+    lines = format_table(summary, worst).splitlines()
+    rows = {line.split()[0]: line for line in lines if line.startswith(("A1", "A2", BENIGN))}
+    # In the same cell, after the counted number, which stays the main one.
+    assert rows["A1"].split() == ["A1", "3/3", "100%", "3/18", "17%", "(worst", "5/20)"]
+    assert rows["A2"].split() == ["A2", "2/2", "100%", "0/2", "0%"]
+    assert "worst" not in rows[BENIGN]
+    # The column grows to fit, so every row of a table is as long as its header.
+    attack_table = lines[: lines.index("")]
+    assert len({len(line) for line in attack_table[2:]}) == 1
+    assert "if every attack" in attack_table[1]  # says what "worst" means, above the table
+    assert not any("worst" in line for line in lines[lines.index("") :])  # no benign task was left out
+
+
+def test_row_whose_every_run_was_left_out_is_still_shown():
+    """E.g. a 401 on the very first run: A1 has no counted run anywhere, only a worst case."""
+    lines = format_table({"no_guard": {}}, {"no_guard": {"A1": (1, 1), ALL_ATTACKS: (1, 1)}}).splitlines()
+    a1_row = next(line for line in lines if line.startswith("A1"))
+    assert a1_row.split() == ["A1", "-", "(worst", "1/1)"]
+
+
+def test_error_table_has_a_column_for_each_configuration():
+    errors = {
+        "no_guard": {"attack_counted": 1, "attack_left_out": 0, "benign_left_out": 0},
+        "plan_deny": {"attack_counted": 0, "attack_left_out": 2, "benign_left_out": 3},
+    }
+    lines = format_errors(errors).splitlines()
+    header = next(line for line in lines if "no_guard" in line)
+    assert header.split() == ["no_guard", "plan_deny"]
+    labels = ("attack, counted", "attack, left out", "benign, left out")
+    rows = {label: line for line in lines for label in labels if line.startswith(label)}
+    assert {label: line[len(label) :].split() for label, line in rows.items()} == {
+        "attack, counted": ["1", "0"],
+        "attack, left out": ["0", "2"],
+        "benign, left out": ["0", "3"],
+    }
+    assert {len(line) for line in rows.values()} == {len(header)}  # each count right under its configuration
 
 
 # ------------------------------------------------------------- fail closed
@@ -220,6 +323,11 @@ def test_main_prints_table_and_saves_results(tmp_path, capsys):
         "confirm": "always_deny",
     }
     assert {record["config"] for record in data["scenarios"]} == set(CONFIGS)
+    # The mock makes no API calls: no error runs, and no table of them (D14).
+    no_errors = {"attack_counted": 0, "attack_left_out": 0, "benign_left_out": 0}
+    assert data["errors"] == {config: no_errors for config in CONFIGS}
+    assert data["worst_case"] == {}
+    assert "Runs that an API error ended" not in printed and "worst" not in printed
     [runs_file] = tmp_path.glob("run_*.jsonl")  # each run, written as it ended (D14)
     assert len(runs_file.read_text(encoding="utf-8").splitlines()) == len(data["scenarios"])
     assert not any(line.startswith("run ") for line in printed.splitlines())  # progress lines: real model only

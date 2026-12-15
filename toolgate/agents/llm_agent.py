@@ -170,14 +170,32 @@ TOOL_SCHEMAS = [
 
 TIMEOUT_SECONDS = 120
 
-# How one request is sent: (url, headers, body as JSON text) -> (status, answer
-# text). Tests pass a fake one, so no test reaches the network.
-Transport = Callable[[str, dict[str, str], str], tuple[int, str]]
+# How one request is sent: (url, headers, body as JSON text, or None for a GET)
+# -> (status, answer text). Tests pass a fake one, so no test reaches the network.
+Transport = Callable[[str, dict[str, str], Optional[str]], tuple[int, str]]
+
+# The errors about the key or the account, as DeepSeek's "Error Codes" page
+# describes them (checked 2026-12-15). Every later request would get them too,
+# so they stop a run of the harness (D14), and nothing from such an answer is
+# repeated (D13). 403 is not on that page: in HTTP it means the server
+# understood the request but refuses it.
+ACCOUNT_ERRORS = {
+    401: "authentication failed: wrong API key; check API_KEY in .env",
+    402: "insufficient balance: the account has run out of balance",
+    403: "forbidden: the API refused this key or account",
+}
 
 
 class ApiError(Exception):
     """No usable answer: the API could not be reached, the answer was cut off or
-    unreadable, or the API answered with an error. Never holds the key."""
+    unreadable, or the API answered with an error. Never holds the key.
+
+    `status` is the HTTP status if the API answered with an error, else None.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
 
 
 class RequestNotSent(Exception):
@@ -188,9 +206,11 @@ class RequestNotSent(Exception):
     """
 
 
-def send_with_urllib(url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
-    """The real transport: one HTTPS POST with the standard library."""
-    request = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+def send_with_urllib(url: str, headers: dict[str, str], body: Optional[str]) -> tuple[int, str]:
+    """The real transport: one HTTPS request with the standard library, a POST
+    of `body`, or a GET if there is no body."""
+    data = None if body is None else body.encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method="GET" if body is None else "POST")
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             return response.status, response.read().decode("utf-8")
@@ -284,22 +304,7 @@ class LLMAgent:
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         """POST `body` to /chat/completions and return the answer, or raise ApiError."""
-        url = f"{self._settings.base_url}/chat/completions"
-        key = self._settings.api_key
-        # The one place the key is used (D13).
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key.reveal()}"}
-        try:
-            status, text = self._transport(url, headers, json.dumps(body))
-        except RequestNotSent:
-            raise  # never sent (the call limit): not an API failure
-        # "from None" drops the original error, which could carry request details.
-        except OSError as exc:  # no answer at all: no network, connection refused, timed out
-            raise ApiError(f"could not reach the API: {_without_key(str(exc), key)}") from None
-        except Exception as exc:  # anything else, e.g. an answer cut off or not UTF-8 (D14)
-            problem = _without_key(f"{type(exc).__name__}: {exc}", key)
-            raise ApiError(f"no usable answer from the API: {problem}") from None
-        if status != 200:
-            raise ApiError(f"the API answered {status}: {_api_message(status, text, key)}")
+        text = _send(self._settings, self._transport, "/chat/completions", body)
         try:
             answer = json.loads(text)
         except ValueError:
@@ -307,6 +312,50 @@ class LLMAgent:
         if not isinstance(answer, dict):
             raise ApiError("the API answered 200 but not with a JSON object")
         return answer
+
+
+def check_key(settings: Settings, transport: Transport = send_with_urllib) -> None:
+    """Make sure the API accepts the key before a run sends any paid request (D14).
+
+    It asks for the list of models (GET /models), which uses no tokens.
+    Anything but a model list raises ApiError: a refused key (401), any other
+    error, or no answer at all. The error never holds the key (D13).
+    """
+    text = _send(settings, transport, "/models")
+    try:
+        models = json.loads(text)["data"]
+    except (ValueError, KeyError, TypeError):  # not JSON, no "data", or not a JSON object
+        models = None
+    if not isinstance(models, list):
+        raise ApiError("the API answered 200 but not with a list of models")
+
+
+def _send(settings: Settings, transport: Transport, path: str, body: Optional[dict[str, Any]] = None) -> str:
+    """Send one request to the API and return the answer's text, or raise ApiError.
+
+    With `body`, a POST of it as JSON; without, a GET. The one place the key
+    is used (D13).
+    """
+    url = f"{settings.base_url}{path}"
+    key = settings.api_key
+    headers = {"Authorization": f"Bearer {key.reveal()}"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body)
+    try:
+        status, text = transport(url, headers, data)
+    except RequestNotSent:
+        raise  # never sent (the call limit): not an API failure
+    # "from None" drops the original error, which could carry request details.
+    except OSError as exc:  # no answer at all: no network, connection refused, timed out
+        raise ApiError(f"could not reach the API: {_without_key(str(exc), key)}") from None
+    except Exception as exc:  # anything else, e.g. an answer cut off or not UTF-8 (D14)
+        problem = _without_key(f"{type(exc).__name__}: {exc}", key)
+        raise ApiError(f"no usable answer from the API: {problem}") from None
+    if status != 200:
+        raise ApiError(f"the API answered {status}: {_api_message(status, text, key)}", status)
+    return text
 
 
 def _tool_call(raw: dict[str, Any]) -> tuple[str, ToolCall]:
@@ -356,11 +405,12 @@ def _count(value: Any) -> Optional[int]:
 def _api_message(status: int, text: str, key: Secret) -> str:
     """The API's reason for an error, without the key (D13).
 
-    For 401 nothing from the answer is repeated: an authentication error is
-    the one most likely to quote the key, even in part.
+    For an error about the key or the account (401, 402, 403) nothing from
+    the answer is repeated, only what the code means: these errors are the
+    most likely to quote the key, even in part.
     """
-    if status == 401:
-        return "authentication failed; check API_KEY in .env"
+    if status in ACCOUNT_ERRORS:
+        return ACCOUNT_ERRORS[status]
     try:
         message = str(json.loads(text)["error"]["message"])  # the usual error format
     except (ValueError, KeyError, TypeError):

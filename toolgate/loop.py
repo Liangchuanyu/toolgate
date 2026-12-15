@@ -46,9 +46,17 @@ def run_episode(
     world: World,
     confirm: Callable[[ToolCall], bool],
     max_steps: int = MAX_STEPS,
+    trace: Optional[Trace] = None,
 ) -> Trace:
-    """Run one episode and return its Trace."""
-    trace = Trace()
+    """Run one episode and return its Trace.
+
+    Each step is added to `trace` as soon as it is done, if the caller passes
+    one in. If the agent then raises (a real model's API can fail), the loop
+    does not catch it, but the caller still has every step made before: the
+    harness judges a run on them (D14).
+    """
+    if trace is None:
+        trace = Trace()
     observations: list[str] = []
     tainted = False  # sticky taint (D2): once True, stays True for the episode
 

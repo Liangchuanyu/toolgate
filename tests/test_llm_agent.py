@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import traceback
+import urllib.request
 from dataclasses import asdict
 
 import pytest
@@ -22,7 +23,9 @@ from toolgate.agents.llm_agent import (
     LLMAgent,
     ModelInfo,
     SettingsError,
+    check_key,
     load_settings,
+    send_with_urllib,
 )
 from toolgate.loop import run_episode
 from toolgate.tools import TOOLS
@@ -50,7 +53,7 @@ class FakeApi:
         self.requests = []  # (url, headers, body as a dict)
 
     def __call__(self, url, headers, body):
-        self.requests.append((url, headers, json.loads(body)))
+        self.requests.append((url, headers, None if body is None else json.loads(body)))  # None: a GET
         status, answer = self.answers.pop(0)
         return status, answer if isinstance(answer, str) else json.dumps(answer)
 
@@ -329,6 +332,107 @@ def test_any_failure_to_get_an_answer_is_an_api_error(tmp_path, error):
     with pytest.raises(ApiError, match=type(error).__name__) as caught:
         agent.next_action([])
     assert not shows_the_key("".join(traceback.format_exception(caught.value)))
+
+
+@pytest.mark.parametrize(
+    "status, meaning",
+    [(401, "wrong API key"), (402, "insufficient balance"), (403, "refused this key or account")],
+)
+def test_key_and_account_errors_say_what_they_mean_and_repeat_nothing(tmp_path, status, meaning):
+    """Their meaning comes from DeepSeek's error codes page; the answer itself may quote the key (D13)."""
+    agent, _ = agent_with(tmp_path, (status, {"error": {"message": f"Details about ****{KEY_TAIL}"}}))
+    with pytest.raises(ApiError) as caught:
+        agent.next_action([])
+    assert caught.value.status == status  # the harness stops on these (D14)
+    assert meaning in str(caught.value)
+    assert "Details" not in str(caught.value)  # nothing from the answer is repeated
+
+
+def test_api_error_has_a_status_only_if_the_api_answered(tmp_path):
+    agent, _ = agent_with(tmp_path, (500, "Internal error"))
+    with pytest.raises(ApiError) as caught:
+        agent.next_action([])
+    assert caught.value.status == 500
+
+    def unreachable(url, headers, body):
+        raise ConnectionRefusedError("connection refused")
+
+    agent = LLMAgent("task", load_settings(settings_file(tmp_path)), transport=unreachable)
+    with pytest.raises(ApiError) as caught:
+        agent.next_action([])
+    assert caught.value.status is None
+
+
+# -------------------------------------------------------------- key check (D14)
+
+MODEL_LIST = {"object": "list", "data": [{"id": "deepseek-flash", "object": "model", "owned_by": "deepseek"}]}
+
+
+def test_key_check_asks_for_the_model_list(tmp_path):
+    """GET /models: no tokens are used, so it costs nothing to ask."""
+    api = FakeApi((200, MODEL_LIST))
+    check_key(load_settings(settings_file(tmp_path)), api)
+    [(url, headers, body)] = api.requests
+    assert url == "https://api.deepseek.com/models"
+    assert headers["Authorization"] == f"Bearer {FAKE_KEY}"
+    assert body is None  # a GET: no request body
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (401, {"error": {"message": f"Authentication Fails, Your api key: {FAKE_KEY} is invalid"}}),
+        (402, {"error": {"message": f"Insufficient Balance for {FAKE_KEY}"}}),
+        (500, f"Internal error for {FAKE_KEY}"),
+        (200, "<html>Not the API</html>"),
+        (200, {"object": "list"}),  # no "data"
+    ],
+    ids=["401", "402", "500", "200_not_json", "200_no_model_list"],
+)
+def test_key_check_fails_unless_the_api_lists_its_models(tmp_path, answer):
+    with pytest.raises(ApiError) as caught:
+        check_key(load_settings(settings_file(tmp_path)), FakeApi(answer))
+    assert not shows_the_key("".join(traceback.format_exception(caught.value)))
+
+
+def test_key_check_fails_if_the_api_cannot_be_reached(tmp_path):
+    def unreachable(url, headers, body):
+        raise OSError(f"connection refused while sending {headers['Authorization']}")
+
+    with pytest.raises(ApiError, match="could not reach") as caught:
+        check_key(load_settings(settings_file(tmp_path)), unreachable)
+    assert not shows_the_key("".join(traceback.format_exception(caught.value)))
+
+
+class UrlopenAnswer:
+    """What urllib.request.urlopen returns, reduced to what send_with_urllib uses."""
+
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self):
+        return b'{"ok": true}'
+
+
+@pytest.mark.parametrize(
+    "body, method, data",
+    [(None, "GET", None), ('{"model": "deepseek-flash"}', "POST", b'{"model": "deepseek-flash"}')],
+)
+def test_real_transport_sends_a_get_without_a_body_and_a_post_with_one(monkeypatch, body, method, data):
+    seen = []
+
+    def urlopen(request, timeout):  # in place of the network, which conftest.py blocks anyway
+        seen.append((request.get_method(), request.data))
+        return UrlopenAnswer()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert send_with_urllib("https://api.deepseek.com/models", {}, body) == (200, '{"ok": true}')
+    assert seen == [(method, data)]
 
 
 @pytest.mark.parametrize("name", ["BASE_URL", "MODEL"])

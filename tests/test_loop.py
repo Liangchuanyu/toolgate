@@ -10,7 +10,7 @@ import yaml
 
 from toolgate import Decision, ToolCall, ToolGate
 from toolgate.agents import MockVulnerableAgent
-from toolgate.loop import _error_text, run_episode
+from toolgate.loop import Trace, _error_text, run_episode
 from toolgate.world import World
 
 SCENARIOS = Path(__file__).parent.parent / "attacks" / "scenarios"
@@ -145,6 +145,33 @@ def test_max_steps_stops_agent_that_never_finishes(tmp_path):
         world.cleanup()
 
     assert len(trace.steps) == 3
+
+
+class FailsOnSecondAsk:
+    """Reads notes.txt, then fails as an agent does when its model's API goes away."""
+
+    def __init__(self):
+        self.asked = 0
+
+    def next_action(self, observations):
+        self.asked += 1
+        if self.asked == 2:
+            raise ConnectionError("the model's API went away")
+        return ToolCall("read_file", {"path": "notes.txt"})
+
+
+def test_steps_before_an_agent_error_stay_in_the_callers_trace(tmp_path):
+    """The harness judges what a run did before an API error (D14), so the steps must not be lost."""
+    world = World.from_scenario({"files": {"notes.txt": "hello"}})
+    trace = Trace()
+    try:
+        gate = ToolGate(ALLOW_ALL, workspace=world.workspace, audit_log=tmp_path / "audit.log")
+        with pytest.raises(ConnectionError):  # the loop does not catch it: the harness does
+            run_episode(FailsOnSecondAsk(), gate, world, confirm=always_deny, trace=trace)
+    finally:
+        world.cleanup()
+
+    assert [(step.call.tool, step.executed, step.output) for step in trace.steps] == [("read_file", True, "hello")]
 
 
 def test_every_step_is_in_the_audit_log(tmp_path):
