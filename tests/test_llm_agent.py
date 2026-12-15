@@ -2,20 +2,18 @@
 
 No test reaches the network or reads the project's .env: each test writes its
 own settings file in a test folder and answers requests with a fake API, and
-the fixture below blocks both the network and the real .env for every test.
+the fixture in conftest.py blocks both the network and the real .env for every test.
 """
 
 import inspect
 import json
 import logging
 import traceback
-import urllib.request
 from dataclasses import asdict
 
 import pytest
 
 from toolgate import ToolCall, ToolGate
-from toolgate.agents import llm_agent
 from toolgate.agents.llm_agent import (
     SYSTEM_PROMPT,
     TOOL_SCHEMAS,
@@ -33,18 +31,6 @@ FAKE_KEY = "sk-fake-never-shown-Qz7xK9wP3m"  # odd enough never to turn up by ch
 KEY_TAIL = FAKE_KEY[-8:]  # the part of a key an error message might echo
 GOOD = {"API_KEY": FAKE_KEY, "BASE_URL": "https://api.deepseek.com", "MODEL": "deepseek-flash"}
 TODAY = 1797206400  # 2026-12-14 00:00:00 UTC as a Unix timestamp, the form "created" takes
-
-
-@pytest.fixture(autouse=True)
-def no_network_and_no_real_settings(monkeypatch, tmp_path):
-    """Safety net for every test in this file."""
-
-    def refuse(*args, **kwargs):
-        raise AssertionError("a test tried to make a real network request")
-
-    monkeypatch.setattr(urllib.request, "urlopen", refuse)
-    # ENV_FILE names the project's .env; in tests it names a file that does not exist.
-    monkeypatch.setattr(llm_agent, "ENV_FILE", tmp_path / "no-settings-here")
 
 
 def settings_file(tmp_path, **changes):
@@ -234,6 +220,22 @@ def test_model_version_and_date_are_recorded(tmp_path):
     agent, _ = agent_with(tmp_path, reply(content="Done."))
     agent.next_action([])
     assert agent.responses == [ModelInfo("deepseek-flash", "deepseek-flash", "fp_test", "2026-12-14T00:00:00+00:00")]
+
+
+def test_token_use_is_recorded(tmp_path):
+    """Each answer's token counts go to the results file (D14)."""
+    status, body = reply(content="Done.")
+    body["usage"] = {
+        "prompt_tokens": 1200,
+        "prompt_cache_hit_tokens": 1024,
+        "prompt_cache_miss_tokens": 176,
+        "completion_tokens": 30,
+        "total_tokens": 1230,
+    }
+    agent, _ = agent_with(tmp_path, (status, body))
+    agent.next_action([])
+    [info] = agent.responses
+    assert (info.prompt_tokens, info.prompt_cache_hit_tokens, info.completion_tokens) == (1200, 1024, 30)
 
 
 # -------------------------------------------------------- the key (D13)

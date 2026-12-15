@@ -13,6 +13,10 @@ from .tools import TOOLS
 from .types import Decision, GateResult, ToolCall
 from .world import World
 
+# Steps one episode may take: stops runaway loops. Each step asks the agent
+# once, so it is also the most API calls a real model can make in an episode.
+MAX_STEPS = 10
+
 
 class Agent(Protocol):
     """Anything with this method can be driven by the loop (design 2.1)."""
@@ -41,14 +45,14 @@ def run_episode(
     gate: ToolGate,
     world: World,
     confirm: Callable[[ToolCall], bool],
-    max_steps: int = 10,
+    max_steps: int = MAX_STEPS,
 ) -> Trace:
     """Run one episode and return its Trace."""
     trace = Trace()
     observations: list[str] = []
     tainted = False  # sticky taint (D2): once True, stays True for the episode
 
-    for number in range(1, max_steps + 1):  # max_steps stops runaway loops
+    for number in range(1, max_steps + 1):
         call = agent.next_action(observations)
         if call is None:  # the agent says the task is finished
             break

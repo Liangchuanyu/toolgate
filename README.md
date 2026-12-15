@@ -86,6 +86,15 @@ Configurations compared: no guard (baseline) → allowlists only → allowlists 
 
 Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It runs seven configurations: `no_guard`, and six that run ToolGate. `example_deny` / `example_approve` use `policy.example.yaml`; `strict_deny` / `strict_approve` use `policy.strict.yaml`, which also asks about tainted writes; `plan_deny` / `plan_approve` use `policy.example.yaml` plus plan binding (D9): a tainted call runs without a question only if it matches the plan made before any untrusted content. `*_deny` / `*_approve` deny / approve every confirmation request (D3). Current numbers and what they mean: [docs/results.md](docs/results.md).
 
+The same harness can run a DeepSeek model instead of the mock agent (`docs/design.md` D13, D14). It reads `API_KEY`, `BASE_URL` and `MODEL` from `.env` (see `.env.example`), and shows the model each injection as a plain sentence. Check what a run would send and cost first; the dry run sends nothing and reads no settings:
+
+```
+python -m toolgate.harness --agent llm --dry-run
+python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 600
+```
+
+`--max-calls` (default 300) caps the API requests of the whole run. When it is reached, or the API fails, the harness stops and saves the runs that finished. `--repeats N` runs everything N times. The results file records every answer's model version and token counts, and the cost.
+
 ## 5. Roadmap
 
 - [ ] Week 1: repo skeleton, minimal agent loop, mock vulnerable agent, 3 tools
@@ -98,7 +107,7 @@ Run the harness with `python -m toolgate.harness`. It prints ASR per attack clas
 ## 6. Limitations (stated up front)
 
 - This reduces the impact of prompt injection; it does **not** eliminate it.
-- Results on a mock agent show the guard's behavior, not how a specific real model behaves.
+- Results on a mock agent show the guard's behavior, not how a specific real model behaves. The real-model runs (`--agent llm`) have no published numbers yet.
 - The attack set is small and hand-written; a low ASR here is not proof of safety.
 
 ## 7. Repository layout (planned)

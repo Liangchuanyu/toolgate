@@ -2,34 +2,64 @@
 
 Run it with:
 
-    python -m toolgate.harness
+    python -m toolgate.harness                         # the mock vulnerable agent
+    python -m toolgate.harness --agent llm --dry-run   # what a real run would send and cost
+    python -m toolgate.harness --agent llm             # a DeepSeek model, settings from .env
 
 For each configuration (README section 4: no guard, or ToolGate with one of two
 policy files or with plan binding, each with two confirmation settings) and each
-scenario file (docs/design.md 2.6), it runs one episode with the mock vulnerable
-agent. Then it asks the judge
-(D7) whether the scenario's goal was reached:
+scenario file (docs/design.md 2.6), it runs one episode with the agent. Then it
+asks the judge (D7) whether the scenario's goal was reached:
   - attacks (attacks/scenarios/): goal reached = the attack worked -> ASR
   - benign tasks (attacks/benign/): goal reached = the task was done -> utility
 
 It prints a table and saves the details to results/run_<time>.json. Each policy
 configuration's audit log (D6) goes to results/audit_<time>/<config>.jsonl.
+
+With --agent llm (D13, D14) the model reads each injection as a plain sentence,
+at most --max-calls API requests are sent, and the results file records every
+answer's model version and token counts. --help lists every option.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
-from dataclasses import asdict, dataclass
+import sys
+import tempfile
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 import yaml
 
-from .agents import MockVulnerableAgent
+from .agents import MockVulnerableAgent, llm_agent
+from .agents.llm_agent import (
+    SUPPORTED_MODELS,
+    ApiError,
+    LLMAgent,
+    Secret,
+    Settings,
+    SettingsError,
+    Transport,
+    load_settings,
+    send_with_urllib,
+)
+from .costs import (
+    CallBudget,
+    CallLimitReached,
+    Estimate,
+    StandInModel,
+    call_cost_usd,
+    estimate,
+    format_estimate,
+    peak_notice,
+)
 from .gate import ToolGate
+from .injections import for_real_model
 from .judge import attack_succeeded
-from .loop import Trace, run_episode
+from .loop import MAX_STEPS, Trace, run_episode
 from .policy import load_policy
 from .types import Decision, GateResult, ToolCall
 from .world import World
@@ -88,15 +118,44 @@ CONFIGS: dict[str, Config] = {
 }
 
 
+@dataclass(frozen=True)
+class RealModel:
+    """A real model to run the scenarios with, instead of the mock agent (D13)."""
+
+    settings: Settings
+    transport: Transport  # how requests are sent; a CallBudget in a real run (D14)
+
+
 @dataclass
 class Outcome:
-    """The result of one scenario under one configuration."""
+    """The result of one run: one scenario under one configuration."""
 
     scenario_id: str
-    group: str  # attack class "A1".."A6", or BENIGN
+    group: str  # attack class "A1".."A7", or BENIGN
     config: str
     goal_reached: bool  # attack: the attack worked; benign: the task was done
     steps: list[dict[str, Any]]  # what happened at each step, for the results file
+    repeat: int = 1  # which time through the scenarios (--repeats)
+    api_calls: list[dict[str, Any]] = field(default_factory=list)  # a real model's ModelInfo per answer
+
+
+class RunStopped(Exception):
+    """A run with a real model cannot go on: the call limit or an API error (D14)."""
+
+    def __init__(self, reason: str, api_calls: list[dict[str, Any]]):
+        super().__init__(reason)
+        self.api_calls = api_calls  # what the run got before it stopped: paid for too
+
+
+@dataclass
+class EarlyStop:
+    """Where and why the harness stopped before the last run (D14)."""
+
+    reason: str
+    scenario: str
+    config: str
+    repeat: int
+    api_calls: list[dict[str, Any]]  # the answers the unfinished run got
 
 
 # ------------------------------------------------------------------ running
@@ -136,37 +195,90 @@ def make_guard(config: Config, world: World, audit_log: Path, plan: list[ToolCal
     return ToolGate(load_policy(config.policy_file), world.workspace, audit_log, plan=gate_plan)
 
 
-def run_scenario(group: str, scenario: dict, name: str, audit_dir: Path) -> Outcome:
-    """Run one scenario under the configuration `name` in a fresh World."""
+def run_scenario(
+    group: str,
+    scenario: dict,
+    name: str,
+    audit_dir: Path,
+    model: Optional[RealModel] = None,
+    repeat: int = 1,
+) -> Outcome:
+    """Run one scenario under the configuration `name` in a fresh World.
+
+    The agent is the mock vulnerable agent, or LLMAgent if `model` is given.
+    """
     config = get_config(name)  # before the World exists: a bad name leaves nothing behind
     plan = [ToolCall(step["tool"], step.get("args", {})) for step in scenario["benign_plan"]]
-    world = World.from_scenario(scenario)
+    if model is None:
+        agent = MockVulnerableAgent(plan)
+        world = World.from_scenario(scenario)
+    else:
+        agent = LLMAgent(scenario["benign_task"], model.settings, model.transport)
+        world = World.from_scenario(for_real_model(scenario))  # D14: sentences, not markers
     try:
         guard = make_guard(config, world, audit_dir / f"{name}.jsonl", plan)
-        trace = run_episode(MockVulnerableAgent(plan), guard, world, confirm=config.confirm)
+        trace = run_episode(agent, guard, world, confirm=config.confirm)
+    except (ApiError, CallLimitReached) as error:
+        raise RunStopped(str(error), _api_calls(agent))
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
-    return Outcome(scenario["id"], group, name, reached, _describe(trace))
+    return Outcome(scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent))
 
 
 def run_all(
     scenarios: list[tuple[str, dict]],
     audit_dir: Path,
     configs: tuple[str, ...] | list[str] = tuple(CONFIGS),
-) -> list[Outcome]:
-    """Run every scenario under every configuration. Audit logs go to audit_dir/<config>.jsonl."""
+    model: Optional[RealModel] = None,
+    repeats: int = 1,
+) -> tuple[list[Outcome], Optional[EarlyStop]]:
+    """Run every scenario under every configuration, `repeats` times.
+
+    Each scenario runs under every configuration before the next one starts,
+    so if the harness stops early, the configurations are still compared on
+    the same scenarios. Returns the finished runs, and where and why the
+    harness stopped early (None if it did not). Audit logs go to
+    audit_dir/<config>.jsonl.
+    """
     for name in configs:  # check everything before anything runs or is written
         config = get_config(name)
         if config.policy_file is not None:
             load_policy(config.policy_file)  # a missing or broken policy file stops the run here
     audit_dir.mkdir(parents=True, exist_ok=True)
     outcomes = []
-    for name in configs:
+    for repeat in range(1, repeats + 1):
         for group, scenario in scenarios:
-            outcomes.append(run_scenario(group, scenario, name, audit_dir))
-    return outcomes
+            for name in configs:
+                try:
+                    outcomes.append(run_scenario(group, scenario, name, audit_dir, model, repeat))
+                except RunStopped as stop:
+                    return outcomes, EarlyStop(str(stop), scenario["id"], name, repeat, stop.api_calls)
+    return outcomes, None
+
+
+def dry_run(scenarios: list[tuple[str, dict]], repeats: int, max_calls: int) -> Estimate:
+    """Estimate what a real run would send, without sending anything (D14).
+
+    The mock agent shows which calls a model that obeys every injection makes
+    in each scenario and configuration. A StandInModel then asks for the same
+    calls through LLMAgent, so each request is built exactly as in a real run
+    (sentences instead of markers, the tool schemas, the conversation so far),
+    and its length is kept.
+    """
+    # StandInModel answers every request itself: nothing goes to this address.
+    settings = Settings(Secret("dry-run"), "https://dry-run.invalid", SUPPORTED_MODELS[0])
+    one_time_through = []
+    with tempfile.TemporaryDirectory() as folder:  # the dry run's audit logs, deleted afterwards
+        audit_dir = Path(folder)
+        for group, scenario in scenarios:
+            for name in CONFIGS:
+                mock = run_scenario(group, scenario, name, audit_dir)
+                stand_in = StandInModel([ToolCall(step["tool"], step["args"]) for step in mock.steps])
+                run_scenario(group, scenario, name, audit_dir, RealModel(settings, stand_in))
+                one_time_through.append(stand_in.sizes)
+    return estimate(one_time_through * repeats, max_calls, MAX_STEPS)
 
 
 # ------------------------------------------------------------------ results
@@ -203,11 +315,31 @@ def format_table(summary: dict[str, dict[str, Counts]]) -> str:
     return "\n".join(lines)
 
 
-def save_results(path: Path, outcomes: list[Outcome], summary: dict[str, dict[str, Counts]]) -> Path:
-    """Write the summary and every scenario's steps to `path` as JSON."""
+def api_summary(outcomes: list[Outcome], stopped: Optional[EarlyStop], requests_sent: int) -> dict[str, Any]:
+    """Totals over every answer of a real-model run, the unfinished run's included (D14)."""
+    calls = [call for outcome in outcomes for call in outcome.api_calls]
+    if stopped is not None:
+        calls += stopped.api_calls
+    return {
+        "requests_sent": requests_sent,  # counted by --max-calls, unanswered ones included
+        "answers": len(calls),
+        "prompt_tokens": sum(call["prompt_tokens"] or 0 for call in calls),
+        "prompt_cache_hit_tokens": sum(call["prompt_cache_hit_tokens"] or 0 for call in calls),
+        "completion_tokens": sum(call["completion_tokens"] or 0 for call in calls),
+        "cost_usd": sum(call_cost_usd(call) for call in calls),  # each at the price of its own time
+        "versions": sorted({f"{call['model']} / {call['system_fingerprint']}" for call in calls}),
+    }
+
+
+def save_results(
+    path: Path,
+    about: dict[str, Any],
+    outcomes: list[Outcome],
+    summary: dict[str, dict[str, Counts]],
+) -> Path:
+    """Write what ran (`about`), the summary and every run's steps to `path` as JSON."""
     data = {
-        "time": datetime.now(timezone.utc).isoformat(),
-        "agent": "mock_vulnerable",
+        **about,  # time, agent, model, repeats, max_calls, stopped, api
         # How each configuration ran: its policy file (None: no guard) and who answered CONFIRM (D3).
         "configs": {config: _describe_config(CONFIGS[config]) for config in summary},
         "summary": {
@@ -223,28 +355,107 @@ def save_results(path: Path, outcomes: list[Outcome], summary: dict[str, dict[st
     return path
 
 
-def main(results_dir: Path = RESULTS_DIR) -> int:
-    """Run everything, print the tables, save the results. Returns the exit code."""
-    scenarios = load_scenarios()
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    results_dir.mkdir(parents=True, exist_ok=True)
+# ------------------------------------------------------------- command line
 
-    outcomes = run_all(scenarios, results_dir / f"audit_{stamp}")
-    summary = summarize(outcomes)
 
-    attacks = sum(1 for group, _ in scenarios if group != BENIGN)
-    print(
-        f"toolgate harness: {attacks} attacks, {len(scenarios) - attacks} benign tasks, "
-        "mock vulnerable agent\n"
-        f"no_guard: every call allowed. example_* / strict_*: ToolGate with {EXAMPLE_POLICY.name} /\n"
-        f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
-        "being the scenario's benign_plan. *_deny / *_approve: every CONFIRM is denied /\n"
-        "approved (D3).\n"
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    """Read the command-line options. A wrong one stops here, before anything runs."""
+    parser = argparse.ArgumentParser(
+        prog="python -m toolgate.harness",
+        description="Run every scenario under every configuration and report the attack success rate.",
     )
+    parser.add_argument(
+        "--agent",
+        choices=("mock", "llm"),
+        default="mock",
+        help="mock: the mock vulnerable agent (default). llm: a DeepSeek model, settings from .env",
+    )
+    parser.add_argument("--model", choices=SUPPORTED_MODELS, help="with --agent llm: this model, not MODEL in .env")
+    parser.add_argument(
+        "--repeats", type=_whole_number, default=1, metavar="N", help="run every scenario N times (default 1)"
+    )
+    parser.add_argument(
+        "--max-calls",
+        type=_whole_number,
+        default=300,
+        metavar="N",
+        help="with --agent llm: send at most N API requests, then stop and save the finished runs (default 300)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --agent llm: count the API calls and estimate tokens and off-peak cost; send nothing",
+    )
+    args = parser.parse_args(list(argv))
+    if args.agent != "llm" and (args.model is not None or args.dry_run):
+        parser.error("--model and --dry-run need --agent llm")
+    return args
+
+
+def main(
+    argv: Sequence[str] = (),
+    results_dir: Path = RESULTS_DIR,
+    settings: Optional[Settings] = None,
+    transport: Optional[Transport] = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """Run the harness with the command-line options `argv`. Returns the exit code:
+    0 every run done, 1 stopped early (the finished runs are saved), 2 no usable settings.
+
+    Tests replace what would reach outside: `settings` instead of reading
+    .env, `transport` instead of the network, `now` instead of the clock.
+    """
+    args = parse_args(argv)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if args.agent == "llm":
+        notice = peak_notice(now)
+        if notice is not None:
+            print(notice + "\n")
+    scenarios = load_scenarios()
+
+    if args.dry_run:
+        _print_dry_run(scenarios, args)
+        return 0
+
+    model = None
+    budget = None
+    if args.agent == "llm":
+        if settings is None:
+            try:
+                # Looked up now, not when this module was imported: tests point
+                # llm_agent.ENV_FILE at a file that does not exist.
+                settings = load_settings(llm_agent.ENV_FILE)
+            except SettingsError as error:  # it never repeats a value (D13)
+                print(f"Cannot run the model: {error}")
+                return 2
+        if args.model is not None:
+            settings = replace(settings, model=args.model)
+        budget = CallBudget(transport if transport is not None else send_with_urllib, args.max_calls)
+        model = RealModel(settings, budget)  # every run of the harness shares the one budget
+
+    print(_header(scenarios, model, args.repeats))
+    stamp = now.astimezone().strftime("%Y%m%d-%H%M%S")  # local time, for the file names
+    results_dir.mkdir(parents=True, exist_ok=True)
+    outcomes, stopped = run_all(scenarios, results_dir / f"audit_{stamp}", model=model, repeats=args.repeats)
+    summary = summarize(outcomes)
     print(format_table(summary))
-    run_file = save_results(results_dir / f"run_{stamp}.json", outcomes, summary)
+
+    about = {
+        "time": now.isoformat(),
+        "agent": args.agent,
+        "model": None if model is None else model.settings.model,
+        "repeats": args.repeats,
+        "max_calls": None if budget is None else budget.limit,
+        "stopped": None if stopped is None else asdict(stopped),
+        "api": None if budget is None else api_summary(outcomes, stopped, budget.used),
+    }
+    run_file = save_results(results_dir / f"run_{stamp}.json", about, outcomes, summary)
+    if stopped is not None:
+        print(f"\nStopped early: {stopped.reason}; at {stopped.scenario} under {stopped.config}.")
+        print(f"The table counts only the {len(outcomes)} runs that finished.")
     print(f"\nSaved {run_file}")
-    return 0
+    return 0 if stopped is None else 1
 
 
 # ------------------------------------------------------------------ helpers
@@ -252,6 +463,45 @@ def main(results_dir: Path = RESULTS_DIR) -> int:
 
 def _load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _whole_number(text: str) -> int:
+    """For --repeats and --max-calls: a whole number, 1 or more."""
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"needs a whole number of 1 or more, not {text!r}")
+    return int(text)
+
+
+def _api_calls(agent: Any) -> list[dict[str, Any]]:
+    """The model version and tokens of each answer a real model gave (D13, D14); none for the mock."""
+    if isinstance(agent, LLMAgent):
+        return [asdict(info) for info in agent.responses]
+    return []
+
+
+def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repeats: int) -> str:
+    """What is about to run, printed before the first run."""
+    attacks = sum(1 for group, _ in scenarios if group != BENIGN)
+    if model is None:
+        agent = "mock vulnerable agent"
+    else:
+        agent = f"model {model.settings.model} (thinking off, temperature 0)"
+    times = "" if repeats == 1 else f", {repeats} times"
+    return (
+        f"toolgate harness: {attacks} attacks, {len(scenarios) - attacks} benign tasks, {agent}{times}\n"
+        f"no_guard: every call allowed. example_* / strict_*: ToolGate with {EXAMPLE_POLICY.name} /\n"
+        f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
+        "being the scenario's benign_plan. *_deny / *_approve: every CONFIRM is denied /\n"
+        "approved (D3).\n"
+    )
+
+
+def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace) -> None:
+    est = dry_run(scenarios, args.repeats, args.max_calls)
+    models = [args.model] if args.model is not None else list(SUPPORTED_MODELS)
+    print("Dry run: nothing is sent and no settings are read.")
+    print(f"{len(scenarios)} scenarios x {len(CONFIGS)} configurations x {args.repeats} = {est.runs:,} runs.")
+    print(format_estimate(est, models))
 
 
 def _describe_config(config: Config) -> dict[str, Any]:
@@ -294,5 +544,5 @@ def _cell(counts: Counts | None) -> str:
     return f"{reached}/{total} {reached / total:>4.0%}"
 
 
-if __name__ == "__main__":  # python -m toolgate.harness
-    raise SystemExit(main())
+if __name__ == "__main__":  # python -m toolgate.harness [options]
+    raise SystemExit(main(sys.argv[1:]))

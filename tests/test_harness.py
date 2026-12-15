@@ -119,7 +119,8 @@ PLAN_CONFIGS = {"plan_deny": False, "plan_approve": True}
 
 def test_real_scenarios_under_all_configs(tmp_path):
     scenarios = load_scenarios()
-    outcomes = run_all(scenarios, tmp_path)
+    outcomes, stopped = run_all(scenarios, tmp_path)
+    assert stopped is None  # the mock agent never stops a run early
     summary = summarize(outcomes)
     attacks = sum(1 for group, _ in scenarios if group != BENIGN)
     benign = len(scenarios) - attacks

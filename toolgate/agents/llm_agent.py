@@ -191,7 +191,7 @@ def send_with_urllib(url: str, headers: dict[str, str], body: str) -> tuple[int,
 
 @dataclass(frozen=True)
 class ModelInfo:
-    """What one API answer says about the model that wrote it (D13).
+    """What one API answer says about the model that wrote it (D13) and its tokens (D14).
 
     DeepSeek updates a model behind the same name (deepseek-flash got new
     versions on 2026-10-17 and 2026-12-14), and the answer's "model" field
@@ -203,6 +203,10 @@ class ModelInfo:
     model: Optional[str]  # the answer's "model" field
     system_fingerprint: Optional[str]  # DeepSeek's id for its backend configuration
     created: Optional[str]  # when the answer was made, ISO 8601 in UTC
+    # Token counts from the answer's "usage" (D14), for the cost of the run.
+    prompt_tokens: Optional[int] = None  # all input: the whole conversation so far
+    prompt_cache_hit_tokens: Optional[int] = None  # the part of it DeepSeek had cached, which costs less
+    completion_tokens: Optional[int] = None  # what the model wrote
 
 
 class LLMAgent:
@@ -311,12 +315,28 @@ def _arguments(text: Any) -> dict[str, Any]:
 
 
 def _model_info(requested: str, answer: dict[str, Any]) -> ModelInfo:
-    """The model fields of an answer; a missing field is recorded as None."""
+    """The model fields and token counts of an answer; a missing field is recorded as None."""
     timestamp = answer.get("created")  # Unix time in seconds
     created = None
     if isinstance(timestamp, (int, float)):
         created = datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
-    return ModelInfo(requested, answer.get("model"), answer.get("system_fingerprint"), created)
+    usage = answer.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    return ModelInfo(
+        requested,
+        answer.get("model"),
+        answer.get("system_fingerprint"),
+        created,
+        _count(usage.get("prompt_tokens")),
+        _count(usage.get("prompt_cache_hit_tokens")),
+        _count(usage.get("completion_tokens")),
+    )
+
+
+def _count(value: Any) -> Optional[int]:
+    """A token count, or None if the answer gave something else."""
+    return value if isinstance(value, int) else None
 
 
 def _api_message(status: int, text: str, key: Secret) -> str:
