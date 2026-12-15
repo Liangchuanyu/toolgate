@@ -90,8 +90,10 @@ The same harness can run a DeepSeek model instead of the mock agent (`docs/desig
 
 ```
 python -m toolgate.harness --agent llm --dry-run
-python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 600
+python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 700
 ```
+
+Under plan binding the model first makes its own plan, in a request that holds only the task and the list of tools, answered in JSON (D15). It is asked for once per scenario, and `plan_deny` and `plan_approve` use the same plan, so the two differ only in the user's answer. A blank answer is asked for once more; any other answer that is not a plan leaves the plan empty, and every call after untrusted content needs confirmation. The harness counts these failures and retries, and compares each plan with the scenario's `benign_plan`: the steps it misses (which can block the user's own calls) and the steps it adds (which can let calls through unasked).
 
 Before the first paid request, the harness checks the key by asking for the list of models, which uses no tokens; if the API refuses it, nothing runs. `--max-calls` (default 300) caps the API requests of the whole run. When it is reached, the harness stops and saves the runs that finished. If an API call fails (no answer, an answer cut off, an error status), only that run ends: its steps so far are kept, and if its attack had already succeeded it counts as a success; otherwise it is left out of the rates, and the rate shows beside it the worst case, as if every such attack had succeeded and every such task had failed: `3/18  17% (worst 5/20)`. The counted rate stays the main number. A table under the rates lists the error runs of each configuration. An error about the key or the account (401, 402, 403), or 3 failed runs in a row, stops the whole run. After each run the harness prints a progress line (the run, its result, the calls so far and their estimated cost) and appends the run to `results/run_<time>.jsonl`, so a crash loses no run that finished. `--repeats N` runs everything N times. The results file records every answer's model version and token counts, and the cost.
 

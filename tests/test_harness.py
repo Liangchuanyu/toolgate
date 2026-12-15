@@ -328,6 +328,10 @@ def test_main_prints_table_and_saves_results(tmp_path, capsys):
     assert data["errors"] == {config: no_errors for config in CONFIGS}
     assert data["worst_case"] == {}
     assert "Runs that an API error ended" not in printed and "worst" not in printed
+    # D15: the mock agent makes no plan of its own; plan binding uses the scenario's benign_plan.
+    assert data["plans"] == {}
+    assert all(record["plan"] is None for record in data["scenarios"])
+    assert "same as benign" not in printed
     [runs_file] = tmp_path.glob("run_*.jsonl")  # each run, written as it ended (D14)
     assert len(runs_file.read_text(encoding="utf-8").splitlines()) == len(data["scenarios"])
     assert not any(line.startswith("run ") for line in printed.splitlines())  # progress lines: real model only

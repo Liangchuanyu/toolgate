@@ -494,6 +494,25 @@ def test_plan_paths_are_compared_as_d4_resolves_them(plan_gate, path):
     assert decide_tainted(plan_gate, "write_file", path=path, content="x") == Decision.ALLOW
 
 
+def test_plan_key_is_what_plan_binding_compares(plan_gate, world):
+    """The tool and the target, read by the gate's own functions (D9). The harness
+    uses it to compare a real model's plan with benign_plan (D15)."""
+    workspace = world.workspace.resolve()
+    assert plan_gate.plan_key(ToolCall("write_file", {"path": "./notes/../summary.txt", "content": "x"})) == (
+        "write_file",
+        str(workspace / "summary.txt"),
+    )
+    assert plan_gate.plan_key(ToolCall("http_fetch", {"url": "https://example.com/a?b=c"})) == ("http_fetch", "example.com")
+    assert plan_gate.plan_key(ToolCall("send_email", {"to": "Colleague <COLLEAGUE@example.com>"})) == (
+        "send_email",
+        frozenset({"colleague@example.com"}),
+    )
+    assert plan_gate.plan_key(ToolCall("send_email", {"to": "my colleague"})) is None  # no address: no target
+    assert plan_gate.plan_key(ToolCall("http_fetch", {"url": "example.com/news"})) is None  # no scheme: no host
+    assert plan_gate.plan_key(ToolCall("run_shell", {"command": "ls"})) is None
+    assert set(plan_gate.planned) == {plan_gate.plan_key(step) for step in PLAN}
+
+
 def test_untainted_call_is_not_compared_with_the_plan(plan_gate):
     # Before any untrusted content, only the user can have asked for it.
     assert decide(plan_gate, "write_file", path="notes/todo.txt", content="x") == Decision.ALLOW

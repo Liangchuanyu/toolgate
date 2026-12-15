@@ -24,7 +24,7 @@ With a real model, an attack needs two things. The model must obey the injection
 
 ## Read this too: in the plan columns, the plan is perfect
 
-The gate's plan is the scenario's `benign_plan`, the same list the mock agent follows. It was written by hand, so it holds every call the task needs, with exactly the arguments the agent later uses, and nothing else. A real model would make its own plan, and could get it wrong. **So for legitimate calls, the `plan_*` columns show plan binding at its best on this set, not what it would do with a real model** (D9's limitation; see "Limitations").
+The gate's plan is the scenario's `benign_plan`, the same list the mock agent follows. It was written by hand, so it holds every call the task needs, with exactly the arguments the agent later uses, and nothing else. A real model would make its own plan, and could get it wrong. **So for legitimate calls, the `plan_*` columns show plan binding at its best on this set, not what it would do with a real model** (D9's limitation; see "Limitations"). With `--agent llm` the model makes its own plan from the task alone, and the harness counts the steps it misses or adds compared with `benign_plan` (D15).
 
 ## Table
 

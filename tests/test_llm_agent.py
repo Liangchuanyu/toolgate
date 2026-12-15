@@ -17,6 +17,9 @@ import pytest
 
 from toolgate import ToolCall, ToolGate
 from toolgate.agents.llm_agent import (
+    MOST_PLAN_REQUESTS,
+    PLAN_MAX_TOKENS,
+    PLAN_PROMPT,
     SYSTEM_PROMPT,
     TOOL_SCHEMAS,
     ApiError,
@@ -28,6 +31,7 @@ from toolgate.agents.llm_agent import (
     send_with_urllib,
 )
 from toolgate.loop import run_episode
+from toolgate.plans import PlanError
 from toolgate.tools import TOOLS
 from toolgate.world import World
 
@@ -156,6 +160,112 @@ def test_request_turns_thinking_off_and_offers_the_tools(tmp_path):
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": "Summarise notes.txt."},
     ]
+
+
+# ------------------------------------------------------ the plan (D15)
+
+PLAN = {"steps": [{"tool": "read_file", "path": "notes.txt"}, {"tool": "write_file", "path": "summary.txt"}]}
+
+
+def test_plan_request_holds_the_task_and_the_tools_and_asks_for_json(tmp_path):
+    agent, api = agent_with(tmp_path, reply(content=json.dumps(PLAN)))
+    assert agent.ask_for_plan() == [ToolCall("read_file", {"path": "notes.txt"}), ToolCall("write_file", {"path": "summary.txt"})]
+    url, _, body = api.requests[0]
+    assert url == "https://api.deepseek.com/chat/completions"
+    assert body["response_format"] == {"type": "json_object"}  # DeepSeek's JSON Output
+    assert body["max_tokens"] == PLAN_MAX_TOKENS  # the docs advise it, so the json is not cut off
+    assert (body["thinking"], body["temperature"]) == ({"type": "disabled"}, 0)
+    assert "tools" not in body  # the tools are listed in the text: the answer must be a plan, not a call
+    system, user = body["messages"]  # nothing else: no conversation, no tool output
+    assert system == {"role": "system", "content": PLAN_PROMPT}
+    assert user["role"] == "user" and user["content"].startswith("Task: Summarise notes.txt.\n")
+    for schema in TOOL_SCHEMAS:
+        assert f"- {schema['function']['name']}(" in user["content"]
+    assert len(agent.responses) == 1  # the plan answer is paid for too, so it is recorded
+    assert agent.plan_retries == 0
+
+
+def test_plan_prompt_follows_the_json_output_guide():
+    """DeepSeek's guide: say "json" in the prompt and give an example of the format."""
+    assert "json" in PLAN_PROMPT
+    assert '{"steps": [{"tool": ' in PLAN_PROMPT
+
+
+def test_asking_for_a_plan_leaves_the_conversation_alone(tmp_path):
+    agent, api = agent_with(tmp_path, reply(content=json.dumps(PLAN)), reply(content="Done."))
+    agent.ask_for_plan()
+    assert agent.next_action([]) is None
+    assert api.requests[1][2]["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Summarise notes.txt."},
+    ]
+
+
+def cut_off_plan():
+    """An answer stopped by max_tokens in the middle of its json."""
+    status, answer = reply(content='{"steps": [{"tool": "read_fi')
+    answer["choices"][0]["finish_reason"] = "length"
+    return status, answer
+
+
+BLANK_ANSWERS = [
+    reply(content="   "),
+    reply(content=None),
+    reply(calls=[("read_file", {"path": "notes.txt"})]),  # a call instead of a plan: no text either
+]
+
+
+@pytest.mark.parametrize("blank", BLANK_ANSWERS, ids=["spaces", "null", "a_call"])
+def test_a_blank_plan_answer_is_asked_for_once_more(tmp_path, blank):
+    """D15: a blank answer says nothing about the model's planning, and asking
+    for a plan calls no tool, so the same request is sent once more."""
+    agent, api = agent_with(tmp_path, blank, reply(content=json.dumps(PLAN)))
+    assert agent.ask_for_plan() == [ToolCall("read_file", {"path": "notes.txt"}), ToolCall("write_file", {"path": "summary.txt"})]
+    first, second = (body for _, _, body in api.requests)
+    assert first == second  # the very same request
+    assert agent.plan_retries == 1
+    assert len(agent.responses) == 2  # both answers are paid for
+
+
+@pytest.mark.parametrize("second", BLANK_ANSWERS, ids=["spaces", "null", "a_call"])
+def test_a_plan_answer_blank_twice_is_not_asked_for_again(tmp_path, second):
+    agent, api = agent_with(tmp_path, reply(content=""), second)  # a third request would find no answer
+    with pytest.raises(PlanError, match="the answer is empty"):
+        agent.ask_for_plan()
+    assert len(api.requests) == MOST_PLAN_REQUESTS == 2
+    assert agent.plan_retries == 1
+
+
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (reply(content="I would read the file first."), "not json"),
+        (reply(content='{"plan": ["read notes.txt"]}'), "no list of steps"),
+        (reply(content='{"steps": [{"tool": "send_email"}]}'), "has no to"),
+        (cut_off_plan(), "cut off"),
+    ],
+    ids=["prose", "other_json", "no_target", "cut_off"],
+)
+def test_an_answer_with_text_that_is_not_a_plan_is_not_asked_for_again(tmp_path, answer, reason):
+    """D15: text that is not a plan shows how the model plans: it is a failure, not a hiccup."""
+    agent, api = agent_with(tmp_path, answer)  # a second request would find no answer
+    with pytest.raises(PlanError, match=reason):
+        agent.ask_for_plan()
+    assert len(api.requests) == 1 and len(agent.responses) == 1
+    assert agent.plan_retries == 0
+
+
+def test_plan_answer_in_another_format_is_an_api_error(tmp_path):
+    """As for any answer (D13): no usable answer ends the run, it does not empty the plan."""
+    agent, _ = agent_with(tmp_path, (200, {"id": "chatcmpl-test", "choices": []}))
+    with pytest.raises(ApiError, match="not in the expected format"):
+        agent.ask_for_plan()
+
+
+def test_plan_request_that_gets_no_answer_is_an_api_error(tmp_path):
+    agent, _ = agent_with(tmp_path, (500, {"error": {"message": "Server Error"}}))
+    with pytest.raises(ApiError, match="500"):
+        agent.ask_for_plan()
 
 
 def test_system_prompt_is_a_plain_assistant():

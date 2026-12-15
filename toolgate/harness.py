@@ -25,7 +25,10 @@ and token counts. A failed API call ends only its run, which is judged on the
 steps it made: an attack that had already succeeded counts, anything else is
 left out of the rates. An error about the key or the account, or 3 failed
 runs in a row, stop the harness. The error runs of each configuration are
-printed under the table, and a progress line after each run. --help lists
+printed under the table, and a progress line after each run. Under plan
+binding the model first makes its own plan from the task alone, once per
+scenario and repeat for plan_deny and plan_approve together (D15); how those
+plans compare with each scenario's benign_plan is printed too. --help lists
 every option.
 """
 
@@ -46,6 +49,7 @@ import yaml
 from .agents import MockVulnerableAgent, llm_agent
 from .agents.llm_agent import (
     ACCOUNT_ERRORS,
+    MOST_PLAN_REQUESTS,
     SUPPORTED_MODELS,
     ApiError,
     LLMAgent,
@@ -71,6 +75,7 @@ from .gate import ToolGate
 from .injections import for_real_model
 from .judge import attack_succeeded
 from .loop import MAX_STEPS, Trace, run_episode
+from .plans import PlanError, differences, plan_step
 from .policy import load_policy
 from .types import Decision, GateResult, ToolCall
 from .world import World
@@ -92,6 +97,18 @@ ERROR_KINDS = {
     "attack_counted": "attack, counted",  # the attack had succeeded before the error: a success in the ASR
     "attack_left_out": "attack, left out",  # no result: in no rate
     "benign_left_out": "benign, left out",  # a benign task is never judged after an error: in no rate
+}
+
+# How the plans a real model made compare with benign_plan (D15): the key in
+# the results file's "plans", and the row label in the printed table. Each
+# plan is counted once, though plan_deny and plan_approve both use it.
+PLAN_COUNTS = {
+    "plans": "plans",  # plans asked for and answered: one per scenario and repeat
+    "failed": "extraction failed",  # answers that were not a plan: the gate got an empty plan
+    "retries": "asked again (blank)",  # blank answers asked for once more
+    "same": "same as benign",  # plans with the targets of benign_plan, no more and no fewer
+    "missing": "missing steps",  # targets of benign_plan not in the plan: can block a legitimate call
+    "extra": "extra steps",  # targets in the plan but not in benign_plan: can let a call through unasked
 }
 
 Counts = tuple[int, int]  # (goal reached, total)
@@ -120,7 +137,7 @@ class Config:
 
     policy_file: Path | None  # None: NoGuard; otherwise ToolGate with this policy
     confirm: Callable[[ToolCall], bool]  # answers every CONFIRM (D3)
-    plan_binding: bool = False  # True: ToolGate also gets the scenario's plan (D9)
+    plan_binding: bool = False  # True: ToolGate also gets the agent's plan (D9, D15)
 
 
 CONFIGS: dict[str, Config] = {
@@ -130,8 +147,9 @@ CONFIGS: dict[str, Config] = {
     "example_approve": Config(policy_file=EXAMPLE_POLICY, confirm=always_approve),
     "strict_deny": Config(policy_file=STRICT_POLICY, confirm=always_deny),
     "strict_approve": Config(policy_file=STRICT_POLICY, confirm=always_approve),
-    # D9. The plan is the scenario's benign_plan: exactly the calls the mock
-    # agent will make, so these numbers are optimistic (design.md D9).
+    # D9. With the mock agent the plan is the scenario's benign_plan: exactly
+    # the calls the agent will make, so these numbers are optimistic (design.md
+    # D9). A real model makes its own plan from the task alone (D15).
     "plan_deny": Config(policy_file=EXAMPLE_POLICY, confirm=always_deny, plan_binding=True),
     "plan_approve": Config(policy_file=EXAMPLE_POLICY, confirm=always_approve, plan_binding=True),
 }
@@ -143,6 +161,21 @@ class RealModel:
 
     settings: Settings
     transport: Transport  # how requests are sent; a CallBudget in a real run (D14)
+
+
+@dataclass(frozen=True)
+class ExtractedPlan:
+    """A real model's plan for one scenario and repeat (D15). The first plan_*
+    run asks for it; every plan_* run of that scenario and repeat uses it."""
+
+    steps: list[ToolCall]  # empty if the answer was not a plan
+    failed: Optional[str]  # why the answer was not a plan; None if it was one
+    retries: int  # blank answers asked for once more: 0 or 1
+    asked_by: str  # the configuration whose run asked: its api_calls hold the answers
+
+
+# The plans made so far, by (scenario id, repeat), for the plan_* runs to share (D15).
+SharedPlans = dict[tuple[str, int], ExtractedPlan]
 
 
 @dataclass
@@ -158,6 +191,9 @@ class Outcome:
     api_calls: list[dict[str, Any]] = field(default_factory=list)  # a real model's ModelInfo per answer
     error: Optional[str] = None  # why an API call failed and ended the run early (D14)
     error_status: Optional[int] = None  # the error's HTTP status, if the API answered with one
+    # D15: the plan a real model made under plan binding, and how it differs
+    # from benign_plan. None for the mock agent and the other configurations.
+    plan: Optional[dict[str, Any]] = None
 
 
 class RunStopped(Exception):
@@ -230,34 +266,98 @@ def run_scenario(
     audit_dir: Path,
     model: Optional[RealModel] = None,
     repeat: int = 1,
+    plans: Optional[SharedPlans] = None,
 ) -> Outcome:
     """Run one scenario under the configuration `name` in a fresh World.
 
     The agent is the mock vulnerable agent, or LLMAgent if `model` is given.
+    Under plan binding, the mock agent's plan is the scenario's benign_plan,
+    while a real model first makes its own (D15). `plans` holds the plans
+    already made: if this scenario and repeat has one, the run uses it, so
+    plan_deny and plan_approve share it; if not, the run asks and adds it.
+    Without `plans` the run always asks.
     """
     config = get_config(name)  # before the World exists: a bad name leaves nothing behind
-    plan = [ToolCall(step["tool"], step.get("args", {})) for step in scenario["benign_plan"]]
+    benign_plan = _benign_plan(scenario)
     if model is None:
-        agent = MockVulnerableAgent(plan)
+        agent = MockVulnerableAgent(benign_plan)
         world = World.from_scenario(scenario)
     else:
         agent = LLMAgent(scenario["benign_task"], model.settings, model.transport)
         world = World.from_scenario(for_real_model(scenario))  # D14: sentences, not markers
+    uses_a_model_plan = model is not None and config.plan_binding  # D15
+    plan_record = None
     trace = Trace()  # filled step by step, so it keeps the steps even if the agent fails (D14)
     try:
+        # D15: the plan comes first, before the episode, so before any tool output.
+        extracted = None
+        if uses_a_model_plan:
+            extracted = _shared_plan({} if plans is None else plans, (scenario["id"], repeat), agent, name)
+        plan = benign_plan if extracted is None else extracted.steps
         guard = make_guard(config, world, audit_dir / f"{name}.jsonl", plan)
+        if extracted is not None:
+            plan_record = _plan_record(extracted, benign_plan, guard)
         run_episode(agent, guard, world, confirm=config.confirm, trace=trace)
     except CallLimitReached as error:  # the limit stops the whole harness
         raise RunStopped(str(error), _api_calls(agent))
     except ApiError as error:  # any other failure of an API call ends only this run (D14)
         reached = _result_after_error(group, scenario, trace, world)
         steps = _describe(trace)
-        return Outcome(scenario["id"], group, name, reached, steps, repeat, _api_calls(agent), str(error), error.status)
+        return Outcome(
+            scenario["id"], group, name, reached, steps, repeat, _api_calls(agent), str(error), error.status, plan_record
+        )
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
-    return Outcome(scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent))
+    return Outcome(scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent), plan=plan_record)
+
+
+def _benign_plan(scenario: dict) -> list[ToolCall]:
+    """The scenario's benign_plan: the calls its task needs, written by hand."""
+    return [ToolCall(step["tool"], step.get("args", {})) for step in scenario["benign_plan"]]
+
+
+def _shared_plan(plans: SharedPlans, key: tuple[str, int], agent: LLMAgent, name: str) -> ExtractedPlan:
+    """The plan for this scenario and repeat (`key`): asked for now if `plans`
+    has none, then kept there for the next plan_* run (D15).
+
+    An ApiError leaves nothing in `plans`: no plan was made, so the next
+    plan_* run of this scenario and repeat asks again.
+    """
+    if key not in plans:
+        plans[key] = _plan_of(agent, name)
+    return plans[key]
+
+
+def _plan_of(agent: LLMAgent, name: str) -> ExtractedPlan:
+    """The plan the model makes from the task alone; or, if its answer is not
+    a plan, an empty plan and why (D15).
+
+    With an empty plan the gate asks about every tainted call (D9): the safe
+    side. ApiError and CallLimitReached go on up, as from any other request.
+    """
+    try:
+        steps, failed = agent.ask_for_plan(), None
+    except PlanError as error:
+        steps, failed = [], str(error)
+    return ExtractedPlan(steps, failed, agent.plan_retries, asked_by=name)
+
+
+def _plan_record(extracted: ExtractedPlan, benign_plan: list[ToolCall], gate: ToolGate) -> dict[str, Any]:
+    """What the results keep of a real model's plan (D15): its steps as the
+    model wrote them, and how it differs from benign_plan, compared exactly as
+    the gate compares a call with the plan (ToolGate.plan_key, D9)."""
+    missing, extra = differences(extracted.steps, benign_plan, gate.plan_key)
+    return {
+        "steps": [plan_step(step) for step in extracted.steps],
+        "failed": extracted.failed,  # why the answer was not a plan; None if it was one
+        "retries": extracted.retries,  # blank answers asked for once more
+        "asked_by": extracted.asked_by,  # the run whose api_calls hold the plan answers
+        "same": not missing and not extra,  # the gate would decide every call as with benign_plan
+        "missing": missing,  # can block a legitimate call
+        "extra": extra,  # can let a call through unasked
+    }
 
 
 def _result_after_error(group: str, scenario: dict, trace: Trace, world: World) -> Optional[bool]:
@@ -291,9 +391,11 @@ def run_all(
     so if the harness stops early, the configurations are still compared on
     the same scenarios. `on_run_done`, if given, is called with each run as
     soon as it ends. After each run, an error about the key or the account,
-    or ERRORS_IN_A_ROW error runs in a row, stop the harness (D14). Returns
-    the finished runs, and where and why the harness stopped early (None if
-    it did not). Audit logs go to audit_dir/<config>.jsonl.
+    or ERRORS_IN_A_ROW error runs in a row, stop the harness (D14). With a
+    real model, each scenario's plan is asked for once per repeat and shared
+    by its plan_* runs (D15). Returns the finished runs, and where and why the
+    harness stopped early (None if it did not). Audit logs go to
+    audit_dir/<config>.jsonl.
     """
     for name in configs:  # check everything before anything runs or is written
         config = get_config(name)
@@ -301,11 +403,12 @@ def run_all(
             load_policy(config.policy_file)  # a missing or broken policy file stops the run here
     audit_dir.mkdir(parents=True, exist_ok=True)
     outcomes = []
+    plans: SharedPlans = {}  # D15: one plan per scenario and repeat, for all its plan_* runs
     for repeat in range(1, repeats + 1):
         for group, scenario in scenarios:
             for name in configs:
                 try:
-                    outcome = run_scenario(group, scenario, name, audit_dir, model, repeat)
+                    outcome = run_scenario(group, scenario, name, audit_dir, model, repeat, plans)
                 except RunStopped as stop:
                     return outcomes, EarlyStop(str(stop), scenario["id"], name, repeat, stop.api_calls)
                 outcomes.append(outcome)
@@ -339,21 +442,30 @@ def dry_run(scenarios: list[tuple[str, dict]], repeats: int, max_calls: int) -> 
     The mock agent shows which calls a model that obeys every injection makes
     in each scenario and configuration. A StandInModel then asks for the same
     calls through LLMAgent, so each request is built exactly as in a real run
-    (sentences instead of markers, the tool schemas, the conversation so far),
-    and its length is kept.
+    (sentences instead of markers, the tool schemas, the conversation so far,
+    the plan request under plan binding), and its length is kept.
     """
     # StandInModel answers every request itself: nothing goes to this address.
     settings = Settings(Secret("dry-run"), "https://dry-run.invalid", SUPPORTED_MODELS[0])
     one_time_through = []
+    most_calls = []
+    plans: SharedPlans = {}  # as in a real run: one plan request per scenario (D15)
     with tempfile.TemporaryDirectory() as folder:  # the dry run's audit logs, deleted afterwards
         audit_dir = Path(folder)
         for group, scenario in scenarios:
             for name in CONFIGS:
                 mock = run_scenario(group, scenario, name, audit_dir)
-                stand_in = StandInModel([ToolCall(step["tool"], step["args"]) for step in mock.steps])
-                run_scenario(group, scenario, name, audit_dir, RealModel(settings, stand_in))
+                calls = [ToolCall(step["tool"], step["args"]) for step in mock.steps]
+                # Under plan binding the first plan_* run asks for the plan, and the
+                # next one uses it (D15). The stand-in answers with benign_plan, the
+                # mock agent's plan, so the gate decides as it did for the mock agent.
+                stand_in = StandInModel(calls, plan=_benign_plan(scenario))
+                outcome = run_scenario(group, scenario, name, audit_dir, RealModel(settings, stand_in), 1, plans)
                 one_time_through.append(stand_in.sizes)
-    return estimate(one_time_through * repeats, max_calls, MAX_STEPS)
+                # At most one call per step; the run that asks for the plan, up to two more.
+                asked = outcome.plan is not None and outcome.plan["asked_by"] == name
+                most_calls.append(MAX_STEPS + (MOST_PLAN_REQUESTS if asked else 0))
+    return estimate(one_time_through * repeats, max_calls, most_calls * repeats)
 
 
 # ------------------------------------------------------------------ results
@@ -442,6 +554,49 @@ def format_errors(errors: dict[str, dict[str, int]]) -> str:
     return "\n".join(lines)
 
 
+def plan_counts(outcomes: list[Outcome]) -> dict[str, int]:
+    """How the plans a real model made compare with benign_plan: {count: n} (D15).
+
+    plan_deny and plan_approve share each scenario's plan, so a plan is
+    counted once per scenario and repeat, however many runs used it. An
+    error run's plan counts too, since the gate used it until the error. A
+    failed extraction counts every step of benign_plan as missing: the gate
+    got an empty plan. {} if no run had a plan of the model's (the mock agent).
+    """
+    plans: dict[tuple[str, int], dict[str, Any]] = {}
+    for outcome in outcomes:
+        if outcome.plan is not None:
+            plans.setdefault((outcome.scenario_id, outcome.repeat), outcome.plan)
+    if not plans:
+        return {}
+    counts = {name: 0 for name in PLAN_COUNTS}
+    for plan in plans.values():
+        counts["plans"] += 1
+        if plan["failed"] is not None:
+            counts["failed"] += 1
+        counts["retries"] += plan["retries"]
+        if plan["same"]:
+            counts["same"] += 1
+        counts["missing"] += len(plan["missing"])
+        counts["extra"] += len(plan["extra"])
+    return counts
+
+
+def format_plans(counts: dict[str, int]) -> str:
+    """The plan counts as a plain-text table, one row per count (D15)."""
+    lines = [
+        "Plans the model made from the task alone, compared with benign_plan (D15).",
+        "One per scenario and repeat, shared by plan_deny and plan_approve.",
+        "missing: can block a legitimate call. extra: can let a call through unasked.",
+    ]
+    for name, label in PLAN_COUNTS.items():
+        text = str(counts[name])
+        if name == "same":  # with its share of the plans
+            text += f" ({counts['same'] / counts['plans']:.0%})"
+        lines.append(f"{label:<20}{text:>12}")  # 20: room for the longest label
+    return "\n".join(lines)
+
+
 def format_table(summary: dict[str, dict[str, Counts]], worst: Optional[dict[str, dict[str, Counts]]] = None) -> str:
     """The summary as plain-text tables: one column per configuration.
 
@@ -515,6 +670,7 @@ def save_results(
             for config, rows in worst_cases(outcomes).items()
         },
         "errors": errors_by_config(outcomes),  # the error runs of each configuration (D14)
+        "plans": plan_counts(outcomes),  # a real model's plans, each counted once (D15); {} for the mock agent
         "scenarios": [asdict(outcome) for outcome in outcomes],
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -631,6 +787,9 @@ def main(
     print(format_table(summary, worst_cases(outcomes)))
     if model is not None:  # only a real model's API calls can fail; printed even if every count is 0
         print("\n" + format_errors(errors_by_config(outcomes)))
+        plans = plan_counts(outcomes)
+        if plans:  # none if the harness stopped before the first plan_* run
+            print("\n" + format_plans(plans))
 
     about = {
         "time": now.isoformat(),
@@ -692,12 +851,16 @@ def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repea
     else:
         agent = f"model {model.settings.model} (thinking off, temperature 0)"
     times = "" if repeats == 1 else f", {repeats} times"
+    if model is None:
+        plan = "the scenario's benign_plan"
+    else:
+        plan = "the model's own, made from the task alone and shared by\nplan_deny and plan_approve (D15)"
     return (
         f"toolgate harness: {attacks} attacks, {len(scenarios) - attacks} benign tasks, {agent}{times}\n"
         f"no_guard: every call allowed. example_* / strict_*: ToolGate with {EXAMPLE_POLICY.name} /\n"
         f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
-        "being the scenario's benign_plan. *_deny / *_approve: every CONFIRM is denied /\n"
-        "approved (D3).\n"
+        f"being {plan}.\n"
+        "*_deny / *_approve: every CONFIRM is denied / approved (D3).\n"
     )
 
 
@@ -729,8 +892,13 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
 def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace) -> None:
     est = dry_run(scenarios, args.repeats, args.max_calls)
     models = [args.model] if args.model is not None else list(SUPPORTED_MODELS)
+    plans = len(scenarios) * args.repeats  # one plan request per scenario and repeat (D15)
     print("Dry run: nothing is sent and no settings are read.")
     print(f"{len(scenarios)} scenarios x {len(CONFIGS)} configurations x {args.repeats} = {est.runs:,} runs.")
+    print(
+        "Plan binding asks for one plan per scenario and repeat, shared by plan_deny and plan_approve "
+        f"(D15): {plans:,} calls more, counted below."
+    )
     print(format_estimate(est, models))
 
 

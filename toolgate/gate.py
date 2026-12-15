@@ -84,9 +84,9 @@ class ToolGate:
         if plan is not None:
             self.planned = {}
             for number, step in enumerate(plan, start=1):
-                target = self._target(step)
-                if target is not None:  # a step without a target can match nothing
-                    self.planned.setdefault((step.tool, target), number)
+                key = self.plan_key(step)
+                if key is not None:  # a step without a target can match nothing
+                    self.planned.setdefault(key, number)
 
     def check(self, call: ToolCall) -> GateResult:
         """Decide on `call`, record the decision in the audit log, return it."""
@@ -130,7 +130,7 @@ class ToolGate:
         # only choose between ALLOW and a question: neither a plan nor a user's
         # "yes" may override a hard rule such as a path outside the workspace.
         if call.tainted and self.planned is not None:  # D9: plan binding
-            step = self.planned.get((call.tool, self._target(call)))
+            step = self.planned.get(self.plan_key(call))  # None for a call without a target
             if step is not None:
                 return GateResult(Decision.ALLOW, f"tainted, but matches step {step} of the plan")
             return GateResult(
@@ -176,6 +176,16 @@ class ToolGate:
         # Compare whole path components, not strings: "workspace_evil" is not
         # inside "workspace" even though the string starts the same way.
         return self._resolve(path).is_relative_to(self.workspace)
+
+    def plan_key(self, call: ToolCall) -> Optional[tuple[str, Target]]:
+        """What plan binding compares (D9): the call's tool and target, or None
+        if it has no target. Plan steps and calls both go through it; so does
+        the harness when it compares a real model's plan with benign_plan (D15).
+        """
+        target = self._target(call)
+        if target is None:
+            return None
+        return (call.tool, target)
 
     def _target(self, call: ToolCall) -> Optional[Target]:
         """Where a call acts, the part plan binding compares (D9); None if unknown.

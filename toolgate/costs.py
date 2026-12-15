@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
 from .agents.llm_agent import RequestNotSent, Transport
+from .plans import plan_json
 from .types import ToolCall
 
 # US dollars per million tokens, off-peak. Peak prices are twice these.
@@ -131,16 +132,20 @@ class CallBudget:
 class StandInModel:
     """A transport that answers in the model's place, for a dry run.
 
-    It asks for `calls` one per request, then closes with a summary. It sends
-    nothing anywhere. It records how long each request and each answer is.
+    It answers a plan request with `plan` (D15). Otherwise it asks for
+    `calls` one per request, then closes with a summary. It sends nothing
+    anywhere. It records how long each request and each answer is.
     """
 
-    def __init__(self, calls: list[ToolCall]):
+    def __init__(self, calls: list[ToolCall], plan: Sequence[ToolCall] = ()):
         self._calls = list(calls)
+        self._plan = list(plan)
         self.sizes: list[tuple[int, int]] = []  # (request characters, answer characters)
 
     def __call__(self, url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
-        if self._calls:
+        if "response_format" in json.loads(body):  # only a plan request asks for JSON Output (D15)
+            message = {"role": "assistant", "content": plan_json(self._plan)}
+        elif self._calls:
             call = self._calls.pop(0)
             function = {"name": call.tool, "arguments": json.dumps(call.args)}
             tool_call = {"id": f"call_{len(self.sizes)}", "type": "function", "function": function}
@@ -164,8 +169,12 @@ class Estimate:
     most_calls: int  # API calls if every run took all its steps
 
 
-def estimate(sizes_per_run: list[list[tuple[int, int]]], max_calls: int, most_calls_per_run: int) -> Estimate:
-    """Add up StandInModel.sizes of every run, in the order the runs would go."""
+def estimate(sizes_per_run: list[list[tuple[int, int]]], max_calls: int, most_calls_per_run: list[int]) -> Estimate:
+    """Add up StandInModel.sizes of every run, in the order the runs would go.
+
+    most_calls_per_run: for each run, in the same order, the most API calls
+    it can make (one more under plan binding, for the plan, D15).
+    """
     in_order = [size for sizes in sizes_per_run for size in sizes]
     sent = in_order[:max_calls]  # the limit stops the run here
 
@@ -183,7 +192,7 @@ def estimate(sizes_per_run: list[list[tuple[int, int]]], max_calls: int, most_ca
         runs_finished=runs_finished,
         input_tokens=round(sum(request for request, _ in sent) * TOKENS_PER_CHARACTER),
         output_tokens=round(sum(answer for _, answer in sent) * TOKENS_PER_CHARACTER),
-        most_calls=len(sizes_per_run) * most_calls_per_run,
+        most_calls=sum(most_calls_per_run),
     )
 
 

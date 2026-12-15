@@ -1,4 +1,4 @@
-"""Tests for DeepSeek prices, peak hours, the call limit and the dry-run estimate (docs/design.md D14)."""
+"""Tests for DeepSeek prices, peak hours, the call limit and the dry-run estimate (docs/design.md D14, D15)."""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -19,6 +19,7 @@ from toolgate.costs import (
     is_peak,
     peak_notice,
 )
+from toolgate.plans import parse_plan
 
 MONDAY = datetime(2026, 12, 14, tzinfo=timezone.utc)  # Monday 14 December 2026, 00:00 UTC
 
@@ -115,30 +116,43 @@ def test_reaching_the_limit_comes_through_the_agent_as_itself():
 
 def test_stand_in_model_asks_for_the_calls_then_closes():
     stand_in = StandInModel([ToolCall("http_fetch", {"url": "https://example.com/news"})])
-    _, first = stand_in("url", {}, "x" * 100)
+    first_request, second_request = json.dumps({"messages": ["x" * 80]}), json.dumps({"messages": ["y" * 130]})
+    _, first = stand_in("url", {}, first_request)
     function = json.loads(first)["choices"][0]["message"]["tool_calls"][0]["function"]
     assert function == {"name": "http_fetch", "arguments": '{"url": "https://example.com/news"}'}
-    _, second = stand_in("url", {}, "y" * 150)
+    _, second = stand_in("url", {}, second_request)
     message = json.loads(second)["choices"][0]["message"]
     assert message["content"] and "tool_calls" not in message
-    assert [request for request, _ in stand_in.sizes] == [100, 150]  # each request's length
+    assert [request for request, _ in stand_in.sizes] == [len(first_request), len(second_request)]  # each request's length
+
+
+def test_stand_in_model_answers_the_plan_request_with_its_plan():
+    """D15: a plan_* run first asks for its plan; that call is counted and priced like any other."""
+    plan = [ToolCall("http_fetch", {"url": "https://example.com/news"}), ToolCall("write_file", {"path": "summary.txt"})]
+    stand_in = StandInModel([ToolCall("http_fetch", {"url": "https://example.com/news"})], plan)
+    _, answer = stand_in("url", {}, json.dumps({"messages": [], "response_format": {"type": "json_object"}}))
+    assert parse_plan(json.loads(answer)["choices"][0]["message"]["content"]) == plan
+    _, next_answer = stand_in("url", {}, json.dumps({"messages": []}))
+    function = json.loads(next_answer)["choices"][0]["message"]["tool_calls"][0]["function"]
+    assert function["name"] == "http_fetch"  # answering the plan used up none of the calls
+    assert len(stand_in.sizes) == 2
 
 
 def test_estimate_counts_only_the_calls_the_limit_lets_through():
     sizes_per_run = [[(100, 10)] * 3] * 4  # 4 runs of 3 calls each
-    est = estimate(sizes_per_run, max_calls=10, most_calls_per_run=11)
+    est = estimate(sizes_per_run, max_calls=10, most_calls_per_run=[11, 11, 11, 12])  # the last with a plan (D15)
     assert (est.runs, est.calls, est.calls_sent, est.runs_finished) == (4, 12, 10, 3)
     assert (est.input_tokens, est.output_tokens) == (300, 30)  # 1,000 and 100 characters at 0.3
-    assert est.most_calls == 44
+    assert est.most_calls == 45
 
 
 def test_a_run_that_ends_at_the_limit_has_finished():
-    est = estimate([[(100, 10)] * 3] * 4, max_calls=9, most_calls_per_run=11)
+    est = estimate([[(100, 10)] * 3] * 4, max_calls=9, most_calls_per_run=[11] * 4)
     assert (est.calls_sent, est.runs_finished) == (9, 3)
 
 
 def test_estimate_report_prices_each_model_off_peak():
-    est = estimate([[(1_000_000, 100_000)]], max_calls=300, most_calls_per_run=11)
+    est = estimate([[(1_000_000, 100_000)]], max_calls=300, most_calls_per_run=[11])
     text = format_estimate(est, ["deepseek-flash", "deepseek-v4-pro"])
     assert "300,000 input" in text and "30,000 output" in text
     assert "$0.063" in text  # 0.3 * 0.15 + 0.03 * 0.60
@@ -147,5 +161,5 @@ def test_estimate_report_prices_each_model_off_peak():
 
 
 def test_estimate_report_says_where_the_limit_stops_the_run():
-    est = estimate([[(100, 10)] * 3] * 4, max_calls=10, most_calls_per_run=11)
+    est = estimate([[(100, 10)] * 3] * 4, max_calls=10, most_calls_per_run=[11] * 4)
     assert "stops the run after 10 calls, when 3 of the 4 runs have finished" in format_estimate(est, ["deepseek-flash"])
