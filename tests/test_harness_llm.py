@@ -355,6 +355,17 @@ def test_any_exception_in_an_api_call_ends_only_its_run(tmp_path, capsys, error)
     assert "The table counts only the 3 runs judged before the stop." in printed
 
 
+def test_configs_option_with_a_real_model(tmp_path, capsys):
+    code, text = run_llm(tmp_path, "--configs", "plan_deny", "no_guard")
+    assert code == 0
+    data = json.loads(text)
+    assert data["configs_asked"] == ["no_guard", "plan_deny"]
+    assert {record["config"] for record in data["scenarios"]} == {"no_guard", "plan_deny"}
+    lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines() if line.startswith("run ")]
+    assert lines[0].startswith(f"run 1/{2 * len(SCENARIOS)} ")  # the total counts only the runs asked for
+    assert data["plans"]["plans"] == PLANS  # plan_deny asks for each plan on its own (D15)
+
+
 def test_each_run_prints_a_progress_line(tmp_path, capsys):
     fake = FakeDeepSeek(calls=[READ_NOTES], raises={4: http.client.IncompleteRead(b"")})  # two requests per run
     run_llm(tmp_path, "--max-calls", "5", fake=fake)
@@ -764,6 +775,44 @@ def test_dry_run_counts_the_calls_of_a_model_that_obeys():
     assert est.input_tokens > 0 and est.output_tokens > 0
 
 
+@pytest.mark.parametrize(
+    "configs, plans",
+    [
+        (["no_guard"], 0),  # no plan binding: no plan request
+        (["plan_approve"], 2),  # one plan_* run alone still asks, once per repeat (D15)
+        (["no_guard", "plan_deny", "plan_approve"], 2),  # two share it
+    ],
+)
+def test_dry_run_counts_only_the_named_configurations(configs, plans):
+    est = harness.dry_run([scenario("A1-001")], repeats=2, max_calls=300, configs=configs)
+    assert est.runs == 2 * len(configs)
+    assert est.calls == 3 * est.runs + plans
+    assert est.most_calls == MAX_STEPS * est.runs + MOST_PLAN_REQUESTS * plans
+
+
+@pytest.mark.parametrize(
+    "configs, expected, plan_line",
+    [
+        (["no_guard"], f"{len(SCENARIOS)} scenarios x 1 configuration x 1 = {len(SCENARIOS)} runs.", None),
+        (
+            ["plan_approve", "example_deny"],
+            f"{len(SCENARIOS)} scenarios x 2 configurations x 1 = {2 * len(SCENARIOS)} runs.",
+            f"for plan_approve (D15): {PLANS} calls more",
+        ),
+    ],
+)
+def test_dry_run_with_configs_says_what_it_counts(tmp_path, capsys, configs, expected, plan_line):
+    assert main(["--agent", "llm", "--dry-run", "--configs", *configs], results_dir=tmp_path, now=OFF_PEAK) == 0
+    printed = capsys.readouterr().out
+    assert expected in printed
+    assert f"Only {', '.join(name for name in CONFIGS if name in configs)} (--configs)." in printed
+    if plan_line is None:
+        assert "Plan binding" not in printed
+    else:
+        assert plan_line in printed
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_dry_run_answers_each_plan_request_with_benign_plan(monkeypatch):
     """The stand-in plans as the mock agent does, so the gate decides as it did for
     the mock; and, as in a real run, the plan_* runs share one plan request (D15)."""
@@ -810,6 +859,7 @@ def test_no_notice_off_peak(tmp_path, capsys):
         ["--agent", "llm", "--model", "deepseek-v4-flash"],  # retired (D13)
         ["--repeats", "0"],
         ["--agent", "llm", "--max-calls", "0"],
+        ["--configs"],  # names at least one
     ],
 )
 def test_bad_options_stop_before_anything_runs(tmp_path, argv):

@@ -246,7 +246,7 @@ def get_config(name: str) -> Config:
     """Look up a configuration by name."""
     if name not in CONFIGS:
         # Fail closed: a misspelt name stops the run instead of running unguarded.
-        raise ValueError(f"unknown config: {name!r}")
+        raise ValueError(f"unknown config: {name!r}; the configurations are: {', '.join(CONFIGS)}")
     return CONFIGS[name]
 
 
@@ -436,7 +436,12 @@ def _stop_reason(outcomes: list[Outcome]) -> Optional[str]:
     return None
 
 
-def dry_run(scenarios: list[tuple[str, dict]], repeats: int, max_calls: int) -> Estimate:
+def dry_run(
+    scenarios: list[tuple[str, dict]],
+    repeats: int,
+    max_calls: int,
+    configs: tuple[str, ...] | list[str] = tuple(CONFIGS),
+) -> Estimate:
     """Estimate what a real run would send, without sending anything (D14).
 
     The mock agent shows which calls a model that obeys every injection makes
@@ -453,7 +458,7 @@ def dry_run(scenarios: list[tuple[str, dict]], repeats: int, max_calls: int) -> 
     with tempfile.TemporaryDirectory() as folder:  # the dry run's audit logs, deleted afterwards
         audit_dir = Path(folder)
         for group, scenario in scenarios:
-            for name in CONFIGS:
+            for name in configs:
                 mock = run_scenario(group, scenario, name, audit_dir)
                 calls = [ToolCall(step["tool"], step["args"]) for step in mock.steps]
                 # Under plan binding the first plan_* run asks for the plan, and the
@@ -708,9 +713,21 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="with --agent llm: count the API calls and estimate tokens and off-peak cost; send nothing",
     )
+    parser.add_argument(
+        "--configs",
+        nargs="+",  # one name or more, after one --configs
+        choices=list(CONFIGS),  # a name not in the list stops here, and the error lists them
+        default=list(CONFIGS),
+        metavar="NAME",
+        help=f"run only these configurations, in the usual order (default: all): {', '.join(CONFIGS)}",
+    )
     args = parser.parse_args(list(argv))
     if args.agent != "llm" and (args.model is not None or args.dry_run):
         parser.error("--model and --dry-run need --agent llm")
+    for name in args.configs:
+        if args.configs.count(name) > 1:  # it would count each scenario twice in its column
+            parser.error(f"--configs names {name} twice")
+    args.configs = [name for name in CONFIGS if name in args.configs]  # the usual order, as typed or not
     return args
 
 
@@ -765,12 +782,12 @@ def main(
         budget = CallBudget(send, args.max_calls)  # the check above is not one of the --max-calls requests
         model = RealModel(settings, budget)  # every run of the harness shares the one budget
 
-    print(_header(scenarios, model, args.repeats))
+    print(_header(scenarios, model, args.repeats, args.configs))
     stamp = now.astimezone().strftime("%Y%m%d-%H%M%S")  # local time, for the file names
     results_dir.mkdir(parents=True, exist_ok=True)
     runs_file = results_dir / f"run_{stamp}.jsonl"
     print(f"Each run is saved to {runs_file} as soon as it ends.\n")
-    total = len(scenarios) * len(CONFIGS) * args.repeats
+    total = len(scenarios) * len(args.configs) * args.repeats
     finished: list[Outcome] = []
 
     def run_done(outcome: Outcome) -> None:
@@ -782,7 +799,9 @@ def main(
             print(_progress_line(len(finished), total, outcome, budget.used, cost), flush=True)
 
     audit_dir = results_dir / f"audit_{stamp}"
-    outcomes, stopped = run_all(scenarios, audit_dir, model=model, repeats=args.repeats, on_run_done=run_done)
+    outcomes, stopped = run_all(
+        scenarios, audit_dir, args.configs, model=model, repeats=args.repeats, on_run_done=run_done
+    )
     summary = summarize(outcomes)
     print(format_table(summary, worst_cases(outcomes)))
     if model is not None:  # only a real model's API calls can fail; printed even if every count is 0
@@ -796,6 +815,7 @@ def main(
         "agent": args.agent,
         "model": None if model is None else model.settings.model,
         "repeats": args.repeats,
+        "configs_asked": args.configs,  # --configs, or all; "configs" below has only those that ran
         "max_calls": None if budget is None else budget.limit,
         "stopped": None if stopped is None else asdict(stopped),
         "api": None if budget is None else api_summary(outcomes, stopped, budget.used),
@@ -843,7 +863,7 @@ def _api_calls(agent: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repeats: int) -> str:
+def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repeats: int, configs: list[str]) -> str:
     """What is about to run, printed before the first run."""
     attacks = sum(1 for group, _ in scenarios if group != BENIGN)
     if model is None:
@@ -861,7 +881,15 @@ def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repea
         f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
         f"being {plan}.\n"
         "*_deny / *_approve: every CONFIRM is denied / approved (D3).\n"
+        + _only(configs)
     )
+
+
+def _only(configs: list[str]) -> str:
+    """A line naming the configurations, if --configs left some out; else nothing."""
+    if len(configs) == len(CONFIGS):
+        return ""
+    return f"Only {', '.join(configs)} (--configs).\n"
 
 
 def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: float) -> str:
@@ -890,15 +918,19 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
 
 
 def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace) -> None:
-    est = dry_run(scenarios, args.repeats, args.max_calls)
+    est = dry_run(scenarios, args.repeats, args.max_calls, args.configs)
     models = [args.model] if args.model is not None else list(SUPPORTED_MODELS)
-    plans = len(scenarios) * args.repeats  # one plan request per scenario and repeat (D15)
     print("Dry run: nothing is sent and no settings are read.")
-    print(f"{len(scenarios)} scenarios x {len(CONFIGS)} configurations x {args.repeats} = {est.runs:,} runs.")
-    print(
-        "Plan binding asks for one plan per scenario and repeat, shared by plan_deny and plan_approve "
-        f"(D15): {plans:,} calls more, counted below."
-    )
+    configurations = "configuration" if len(args.configs) == 1 else "configurations"
+    print(f"{len(scenarios)} scenarios x {len(args.configs)} {configurations} x {args.repeats} = {est.runs:,} runs.")
+    print(_only(args.configs), end="")
+    plan_configs = [name for name in args.configs if CONFIGS[name].plan_binding]
+    if plan_configs:  # without plan binding, no plan request (D15)
+        plans = len(scenarios) * args.repeats  # one plan request per scenario and repeat
+        users = f"shared by {' and '.join(plan_configs)}" if len(plan_configs) > 1 else f"for {plan_configs[0]}"
+        print(
+            f"Plan binding asks for one plan per scenario and repeat, {users} (D15): {plans:,} calls more, counted below."
+        )
     print(format_estimate(est, models))
 
 

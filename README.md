@@ -90,8 +90,11 @@ The same harness can run a DeepSeek model instead of the mock agent (`docs/desig
 
 ```
 python -m toolgate.harness --agent llm --dry-run
+python -m toolgate.harness --agent llm --model deepseek-flash --configs no_guard
 python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 700
 ```
+
+`--configs` runs only the configurations it names (the second line: 25 runs, 79 calls in the dry run), and works with the mock agent too. A name that does not exist stops the harness before anything runs, and the error lists the names that do.
 
 Under plan binding the model first makes its own plan, in a request that holds only the task and the list of tools, answered in JSON (D15). It is asked for once per scenario, and `plan_deny` and `plan_approve` use the same plan, so the two differ only in the user's answer. A blank answer is asked for once more; any other answer that is not a plan leaves the plan empty, and every call after untrusted content needs confirmation. The harness counts these failures and retries, and compares each plan with the scenario's `benign_plan`: the steps it misses (which can block the user's own calls) and the steps it adds (which can let calls through unasked).
 

@@ -182,9 +182,10 @@ def test_error_table_has_a_column_for_each_configuration():
 def test_unknown_config_is_refused(tmp_path):
     # A typo must stop the run, never fall back to running without a guard.
     # Every name is checked first, so nothing runs and nothing is written.
-    with pytest.raises(ValueError, match="unknown config"):
+    with pytest.raises(ValueError, match="unknown config") as error:
         run_all(load_scenarios(), tmp_path / "audit", configs=["no_guard", "strict_dney"])
     assert not (tmp_path / "audit").exists()
+    assert all(name in str(error.value) for name in CONFIGS)  # the error lists what it could have been
 
 
 def test_missing_policy_file_is_refused(tmp_path, monkeypatch):
@@ -323,6 +324,8 @@ def test_main_prints_table_and_saves_results(tmp_path, capsys):
         "confirm": "always_deny",
     }
     assert {record["config"] for record in data["scenarios"]} == set(CONFIGS)
+    assert data["configs_asked"] == list(CONFIGS)  # no --configs: all of them
+    assert "(--configs)" not in printed
     # The mock makes no API calls: no error runs, and no table of them (D14).
     no_errors = {"attack_counted": 0, "attack_left_out": 0, "benign_left_out": 0}
     assert data["errors"] == {config: no_errors for config in CONFIGS}
@@ -346,3 +349,45 @@ def test_main_prints_table_and_saves_results(tmp_path, capsys):
     assert "confirm" in {json.loads(line)["decision"] for line in log}  # D8 reaches the log
     plan_log = (audit_dir / "plan_deny.jsonl").read_text(encoding="utf-8").splitlines()
     assert any("of the plan" in json.loads(line)["reason"] for line in plan_log)  # so does D9
+
+
+def test_configs_option_runs_only_the_named_configurations(tmp_path, capsys):
+    # Typed in any order, they run, and are listed, in the usual order.
+    assert main(["--configs", "plan_deny", "no_guard"], results_dir=tmp_path) == 0
+    printed = capsys.readouterr().out
+    assert "Only no_guard, plan_deny (--configs)." in printed
+    [run_file] = tmp_path.glob("run_*.json")
+    data = json.loads(run_file.read_text(encoding="utf-8"))
+    assert data["configs_asked"] == ["no_guard", "plan_deny"]
+    assert list(data["summary"]) == ["no_guard", "plan_deny"]
+    assert [record["config"] for record in data["scenarios"]] == ["no_guard", "plan_deny"] * len(load_scenarios())
+
+
+@pytest.mark.parametrize(
+    "argv, wrong",
+    [
+        (["--configs", "no_gaurd"], "no_gaurd"),
+        # Every name is checked, not only the first; a dry run checks them too.
+        (["--agent", "llm", "--dry-run", "--configs", "no_guard", "plan_dney"], "plan_dney"),
+        (["--configs", "No_Guard"], "No_Guard"),  # names are exact: no guessing
+    ],
+)
+def test_a_wrong_config_name_stops_before_anything_runs_and_lists_the_names(tmp_path, capsys, argv, wrong):
+    # Fail closed: a typo is never skipped, so a run cannot quietly leave a configuration out.
+    with pytest.raises(SystemExit) as stop:
+        main(argv, results_dir=tmp_path)
+    assert stop.value.code == 2  # argparse's code for a wrong option
+    printed = capsys.readouterr()
+    assert wrong in printed.err
+    assert all(name in printed.err for name in CONFIGS)  # what it could have been
+    assert printed.out == ""  # nothing ran
+    assert list(tmp_path.iterdir()) == []  # nothing was written
+
+
+def test_a_config_named_twice_stops_before_anything_runs(tmp_path, capsys):
+    # Running it twice would count each scenario twice in its column.
+    with pytest.raises(SystemExit) as stop:
+        main(["--configs", "no_guard", "plan_deny", "no_guard"], results_dir=tmp_path)
+    assert stop.value.code == 2
+    assert "--configs names no_guard twice" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
