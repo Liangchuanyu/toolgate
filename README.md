@@ -93,7 +93,7 @@ python -m toolgate.harness --agent llm --dry-run
 python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 600
 ```
 
-`--max-calls` (default 300) caps the API requests of the whole run. When it is reached, or the API fails, the harness stops and saves the runs that finished. `--repeats N` runs everything N times. The results file records every answer's model version and token counts, and the cost.
+`--max-calls` (default 300) caps the API requests of the whole run. When it is reached, the harness stops and saves the runs that finished. If an API call fails (no answer, an answer cut off, an error status), only that run ends: it is recorded as an error, left out of the rates and counted apart. After each run the harness prints a progress line (the run, its result, the calls so far and their estimated cost) and appends the run to `results/run_<time>.jsonl`, so a crash loses no run that finished. `--repeats N` runs everything N times. The results file records every answer's model version and token counts, and the cost.
 
 ## 5. Roadmap
 

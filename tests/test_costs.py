@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from toolgate import ToolCall
-from toolgate.agents.llm_agent import SUPPORTED_MODELS
+from toolgate.agents.llm_agent import SUPPORTED_MODELS, LLMAgent, Secret, Settings
 from toolgate.costs import (
     OFF_PEAK_PRICES,
     CallBudget,
@@ -97,9 +97,17 @@ def test_budget_sends_calls_until_the_limit():
     assert budget.used == 2
 
 
-def test_reaching_the_limit_is_not_a_network_error():
-    """LLMAgent turns an OSError into "could not reach the API"; the limit must stay itself."""
-    assert not issubclass(CallLimitReached, OSError)
+def test_reaching_the_limit_comes_through_the_agent_as_itself():
+    """LLMAgent turns every other failure of a request into ApiError, which ends
+    only one run (D14). The limit must stay itself: it stops the whole harness."""
+
+    def never_used(url, headers, body):
+        raise AssertionError("the limit is 0: nothing may be sent")
+
+    settings = Settings(Secret("sk-test"), "https://api.example.invalid", SUPPORTED_MODELS[0])
+    agent = LLMAgent("task", settings, transport=CallBudget(never_used, limit=0))
+    with pytest.raises(CallLimitReached):
+        agent.next_action([])
 
 
 # ---------------------------------------------------------------- dry run

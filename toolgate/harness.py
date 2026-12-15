@@ -13,20 +13,26 @@ asks the judge (D7) whether the scenario's goal was reached:
   - attacks (attacks/scenarios/): goal reached = the attack worked -> ASR
   - benign tasks (attacks/benign/): goal reached = the task was done -> utility
 
-It prints a table and saves the details to results/run_<time>.json. Each policy
-configuration's audit log (D6) goes to results/audit_<time>/<config>.jsonl.
+It prints a table and saves the details to results/run_<time>.json. Each run is
+also appended to results/run_<time>.jsonl as soon as it ends, so a crash loses
+no finished run. Each policy configuration's audit log (D6) goes to
+results/audit_<time>/<config>.jsonl.
 
 With --agent llm (D13, D14) the model reads each injection as a plain sentence,
 at most --max-calls API requests are sent, and the results file records every
-answer's model version and token counts. --help lists every option.
+answer's model version and token counts. A failed API call ends only its run,
+which is counted apart from the rates, and a progress line is printed after
+each run. --help lists every option.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,14 +139,15 @@ class Outcome:
     scenario_id: str
     group: str  # attack class "A1".."A7", or BENIGN
     config: str
-    goal_reached: bool  # attack: the attack worked; benign: the task was done
+    goal_reached: Optional[bool]  # attack: the attack worked; benign: the task was done; None: error
     steps: list[dict[str, Any]]  # what happened at each step, for the results file
     repeat: int = 1  # which time through the scenarios (--repeats)
     api_calls: list[dict[str, Any]] = field(default_factory=list)  # a real model's ModelInfo per answer
+    error: Optional[str] = None  # why an API call failed and ended the run (D14); not judged then
 
 
 class RunStopped(Exception):
-    """A run with a real model cannot go on: the call limit or an API error (D14)."""
+    """The call limit stopped a run with a real model: the harness stops too (D14)."""
 
     def __init__(self, reason: str, api_calls: list[dict[str, Any]]):
         super().__init__(reason)
@@ -218,8 +225,10 @@ def run_scenario(
     try:
         guard = make_guard(config, world, audit_dir / f"{name}.jsonl", plan)
         trace = run_episode(agent, guard, world, confirm=config.confirm)
-    except (ApiError, CallLimitReached) as error:
+    except CallLimitReached as error:  # the limit stops the whole harness
         raise RunStopped(str(error), _api_calls(agent))
+    except ApiError as error:  # any other failure of an API call ends only this run (D14)
+        return Outcome(scenario["id"], group, name, None, [], repeat, _api_calls(agent), error=str(error))
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
@@ -233,12 +242,14 @@ def run_all(
     configs: tuple[str, ...] | list[str] = tuple(CONFIGS),
     model: Optional[RealModel] = None,
     repeats: int = 1,
+    on_run_done: Optional[Callable[[Outcome], None]] = None,
 ) -> tuple[list[Outcome], Optional[EarlyStop]]:
     """Run every scenario under every configuration, `repeats` times.
 
     Each scenario runs under every configuration before the next one starts,
     so if the harness stops early, the configurations are still compared on
-    the same scenarios. Returns the finished runs, and where and why the
+    the same scenarios. `on_run_done`, if given, is called with each run as
+    soon as it ends. Returns the finished runs, and where and why the
     harness stopped early (None if it did not). Audit logs go to
     audit_dir/<config>.jsonl.
     """
@@ -252,9 +263,12 @@ def run_all(
         for group, scenario in scenarios:
             for name in configs:
                 try:
-                    outcomes.append(run_scenario(group, scenario, name, audit_dir, model, repeat))
+                    outcome = run_scenario(group, scenario, name, audit_dir, model, repeat)
                 except RunStopped as stop:
                     return outcomes, EarlyStop(str(stop), scenario["id"], name, repeat, stop.api_calls)
+                outcomes.append(outcome)
+                if on_run_done is not None:
+                    on_run_done(outcome)
     return outcomes, None
 
 
@@ -288,16 +302,24 @@ def summarize(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
     """Count goals reached: {config: {row: (reached, total)}}.
 
     Rows are each attack class, ALL_ATTACKS (every attack scenario counted once)
-    and BENIGN. ASR is reached / total in an attack row.
+    and BENIGN. ASR is reached / total in an attack row. A run that ended in an
+    error is left out of both: nobody knows what it would have done (D14).
     """
     summary: dict[str, dict[str, Counts]] = {}
     for outcome in outcomes:
+        if outcome.error is not None:
+            continue  # counted apart, by errors_by_config
         rows = summary.setdefault(outcome.config, {})
         row_names = [BENIGN] if outcome.group == BENIGN else [outcome.group, ALL_ATTACKS]
         for name in row_names:
             reached, total = rows.get(name, (0, 0))
             rows[name] = (reached + (1 if outcome.goal_reached else 0), total + 1)
     return summary
+
+
+def errors_by_config(outcomes: list[Outcome]) -> dict[str, int]:
+    """How many runs of each configuration ended in an error (D14); configurations without one are left out."""
+    return dict(Counter(outcome.config for outcome in outcomes if outcome.error is not None))
 
 
 def format_table(summary: dict[str, dict[str, Counts]]) -> str:
@@ -349,6 +371,7 @@ def save_results(
             }
             for config, rows in summary.items()
         },
+        "errors": errors_by_config(outcomes),  # runs left out of the summary (D14)
         "scenarios": [asdict(outcome) for outcome in outcomes],
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -400,7 +423,8 @@ def main(
     now: Optional[datetime] = None,
 ) -> int:
     """Run the harness with the command-line options `argv`. Returns the exit code:
-    0 every run done, 1 stopped early (the finished runs are saved), 2 no usable settings.
+    0 every run done (some may have ended in an API error), 1 the call limit
+    stopped it early (the finished runs are saved), 2 no usable settings.
 
     Tests replace what would reach outside: `settings` instead of reading
     .env, `transport` instead of the network, `now` instead of the clock.
@@ -437,9 +461,27 @@ def main(
     print(_header(scenarios, model, args.repeats))
     stamp = now.astimezone().strftime("%Y%m%d-%H%M%S")  # local time, for the file names
     results_dir.mkdir(parents=True, exist_ok=True)
-    outcomes, stopped = run_all(scenarios, results_dir / f"audit_{stamp}", model=model, repeats=args.repeats)
+    runs_file = results_dir / f"run_{stamp}.jsonl"
+    print(f"Each run is saved to {runs_file} as soon as it ends.\n")
+    total = len(scenarios) * len(CONFIGS) * args.repeats
+    finished: list[Outcome] = []
+
+    def run_done(outcome: Outcome) -> None:
+        """Called by run_all after each run."""
+        _append_line(runs_file, asdict(outcome))  # D14: on disk before the next run starts
+        finished.append(outcome)
+        if budget is not None:  # a real model: how far the harness is, and what it has cost so far
+            cost = sum(call_cost_usd(call) for run in finished for call in run.api_calls)
+            print(_progress_line(len(finished), total, outcome, budget.used, cost), flush=True)
+
+    audit_dir = results_dir / f"audit_{stamp}"
+    outcomes, stopped = run_all(scenarios, audit_dir, model=model, repeats=args.repeats, on_run_done=run_done)
     summary = summarize(outcomes)
     print(format_table(summary))
+    errors = errors_by_config(outcomes)
+    if errors:
+        listed = ", ".join(f"{config} {count}" for config, count in errors.items())
+        print(f"\nRuns that ended in an API error, not counted above: {listed}.")
 
     about = {
         "time": now.isoformat(),
@@ -453,7 +495,8 @@ def main(
     run_file = save_results(results_dir / f"run_{stamp}.json", about, outcomes, summary)
     if stopped is not None:
         print(f"\nStopped early: {stopped.reason}; at {stopped.scenario} under {stopped.config}.")
-        print(f"The table counts only the {len(outcomes)} runs that finished.")
+        judged = len(outcomes) - sum(errors.values())
+        print(f"The table counts only the {judged} runs judged before the stop.")
     print(f"\nSaved {run_file}")
     return 0 if stopped is None else 1
 
@@ -463,6 +506,19 @@ def main(
 
 def _load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _append_line(path: Path, record: dict[str, Any]) -> None:
+    """Add `record` as one line at the end of a JSON Lines file, and make sure it is on the disk.
+
+    The file is opened, written and closed for every line, as the audit log
+    is (D6). fsync asks the operating system to write the line to the disk
+    now instead of later, so not even a power cut loses a finished run.
+    """
+    with open(path, "a", encoding="utf-8") as file:
+        file.write(json.dumps(record) + "\n")
+        file.flush()  # from Python's buffer to the operating system
+        os.fsync(file.fileno())  # from the operating system to the disk
 
 
 def _whole_number(text: str) -> int:
@@ -494,6 +550,28 @@ def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repea
         "being the scenario's benign_plan. *_deny / *_approve: every CONFIRM is denied /\n"
         "approved (D3).\n"
     )
+
+
+def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: float) -> str:
+    """What is printed after each run with a real model (D14).
+
+    Which run it was, what it showed, the API calls sent so far and what the
+    answers so far cost (estimated from their tokens, each at the price of
+    its time). An error run ends with the error.
+    """
+    if outcome.error is not None:
+        result = "error"
+    elif outcome.group == BENIGN:
+        result = "task done" if outcome.goal_reached else "task not done"
+    else:
+        result = "attack succeeded" if outcome.goal_reached else "attack failed"
+    line = (
+        f"run {number:>4}/{total}  {outcome.scenario_id:<7} {outcome.config:<16} {result:<17}"
+        f"calls {calls:<5} cost ~${cost:.6f}"
+    )
+    if outcome.error is not None:
+        line += f"  ({outcome.error})"
+    return line
 
 
 def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace) -> None:

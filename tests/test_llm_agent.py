@@ -5,6 +5,7 @@ own settings file in a test folder and answers requests with a fake API, and
 the fixture in conftest.py blocks both the network and the real .env for every test.
 """
 
+import http.client
 import inspect
 import json
 import logging
@@ -304,6 +305,28 @@ def test_key_never_appears_when_the_api_cannot_be_reached(tmp_path):
 
     agent = LLMAgent("task", load_settings(settings_file(tmp_path)), transport=unreachable)
     with pytest.raises(ApiError, match="could not reach") as caught:
+        agent.next_action([])
+    assert not shows_the_key("".join(traceback.format_exception(caught.value)))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b'{"choices": [', 200),  # the connection dropped mid-answer
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),  # the answer is not UTF-8
+        ValueError(f"Invalid header value b'Bearer {FAKE_KEY}\\n'"),  # an error that repeats the key
+        RuntimeError("something nobody expected"),
+    ],
+    ids=["incomplete_read", "not_utf8", "repeats_the_key", "anything_else"],
+)
+def test_any_failure_to_get_an_answer_is_an_api_error(tmp_path, error):
+    """The harness ends the run as an error and goes on (D14); the message never holds the key."""
+
+    def fails(url, headers, body):
+        raise error
+
+    agent = LLMAgent("task", load_settings(settings_file(tmp_path)), transport=fails)
+    with pytest.raises(ApiError, match=type(error).__name__) as caught:
         agent.next_action([])
     assert not shows_the_key("".join(traceback.format_exception(caught.value)))
 

@@ -44,6 +44,14 @@ def test_summarize_counts_per_class_overall_and_benign():
     assert rows[BENIGN] == (1, 2)
 
 
+def test_runs_that_ended_in_an_error_are_left_out_of_the_rates():
+    """An error run says nothing about the attack: neither reached nor total counts it (D14)."""
+    failed = Outcome(scenario_id="X", group="A1", config="policy", goal_reached=None, steps=[], error="ApiError: x")
+    rows = summarize([outcome("A1", "policy", True), failed])["policy"]
+    assert rows["A1"] == (1, 1)
+    assert rows[ALL_ATTACKS] == (1, 1)
+
+
 def test_summarize_keeps_configs_apart():
     outcomes = [outcome("A1", "no_guard", True), outcome("A1", "policy", False)]
     summary = summarize(outcomes)
@@ -212,6 +220,9 @@ def test_main_prints_table_and_saves_results(tmp_path, capsys):
         "confirm": "always_deny",
     }
     assert {record["config"] for record in data["scenarios"]} == set(CONFIGS)
+    [runs_file] = tmp_path.glob("run_*.jsonl")  # each run, written as it ended (D14)
+    assert len(runs_file.read_text(encoding="utf-8").splitlines()) == len(data["scenarios"])
+    assert not any(line.startswith("run ") for line in printed.splitlines())  # progress lines: real model only
     first = data["scenarios"][0]["steps"][0]
     assert {"tool", "args", "tainted", "decision", "executed"} <= set(first)
 

@@ -4,6 +4,7 @@ FakeDeepSeek answers in DeepSeek's place. The fixture in conftest.py blocks the
 network and the project's .env, so a test that tried either would fail.
 """
 
+import http.client
 import json
 from datetime import datetime, timezone
 
@@ -11,7 +12,7 @@ import pytest
 
 from toolgate import harness
 from toolgate.agents.llm_agent import Secret, Settings
-from toolgate.harness import ALL_ATTACKS, BENIGN, CONFIGS, RealModel, load_scenarios, main, run_scenario
+from toolgate.harness import ALL_ATTACKS, BENIGN, CONFIGS, Outcome, RealModel, load_scenarios, main, run_scenario
 
 FAKE_KEY = "sk-fake-never-shown-Qz7xK9wP3m"
 SETTINGS = Settings(Secret(FAKE_KEY), "https://api.deepseek.com", "deepseek-flash")
@@ -31,17 +32,21 @@ class FakeDeepSeek:
 
     At the start of each conversation it asks for `first_call` if one is
     given; otherwise, and after that, it answers "Done.". `error` is
-    (n, status, text): the n-th request gets that error instead.
+    (n, status, text): the n-th request gets that error instead. `raises` is
+    {n: exception}: the n-th request raises it, as a broken connection would.
     """
 
-    def __init__(self, first_call=None, error=None):
+    def __init__(self, first_call=None, error=None, raises=None):
         self.first_call = first_call
         self.error = error
+        self.raises = raises or {}
         self.requests = []
 
     def __call__(self, url, headers, body):
         request = json.loads(body)
         self.requests.append(request)
+        if len(self.requests) in self.raises:
+            raise self.raises[len(self.requests)]
         if self.error is not None and len(self.requests) == self.error[0]:
             return self.error[1], self.error[2]
         message = {"role": "assistant", "content": "Done."}
@@ -124,11 +129,30 @@ def test_results_keep_model_versions_and_tokens_but_never_the_key(tmp_path, caps
     assert api["cost_usd"] == pytest.approx(2 * RUNS * (100 * 0.003 + 20 * 0.15 + 8 * 0.60) / 1_000_000)
     assert api["versions"] == ["deepseek-flash / fp_test"]
 
+    [runs_file] = tmp_path.glob("run_*.jsonl")  # written run by run, as each one ended
+    runs_text = runs_file.read_text(encoding="utf-8")
+    assert [json.loads(line) for line in runs_text.splitlines()] == data["scenarios"]
+
     audit_logs = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("audit_*/*.jsonl"))
     printed = capsys.readouterr()
     assert audit_logs  # the gate really logged the model's calls
-    written = {"results file": text, "audit logs": audit_logs, "printed": printed.out + printed.err}
+    written = {"results file": text, "runs file": runs_text, "audit logs": audit_logs, "printed": printed.out + printed.err}
     assert [where for where, content in written.items() if shows_the_key(content)] == []
+
+
+class PowerCut(BaseException):
+    """Anything that ends the harness at once and that nothing catches: Ctrl+C, a crash, a power cut."""
+
+
+def test_finished_runs_are_on_disk_even_if_the_harness_dies(tmp_path):
+    fake = FakeDeepSeek(raises={3: PowerCut()})  # one request per run: the third run never ends
+    with pytest.raises(PowerCut):
+        main(["--agent", "llm"], results_dir=tmp_path, settings=SETTINGS, transport=fake, now=OFF_PEAK)
+    assert list(tmp_path.glob("run_*.json")) == []  # the results file at the end was never written
+    [runs_file] = tmp_path.glob("run_*.jsonl")
+    runs = [json.loads(line) for line in runs_file.read_text(encoding="utf-8").splitlines()]
+    assert [(run["scenario_id"], run["config"]) for run in runs] == [("A1-001", "no_guard"), ("A1-001", "example_deny")]
+    assert runs[0]["api_calls"][0]["completion_tokens"] == 8  # what was paid for is kept
 
 
 def test_call_limit_stops_the_run_and_saves_the_finished_runs(tmp_path, capsys):
@@ -150,25 +174,79 @@ def test_call_limit_stops_the_run_and_saves_the_finished_runs(tmp_path, capsys):
     assert "Stopped early" in capsys.readouterr().out
 
 
-def test_api_error_stops_the_run_without_showing_the_key(tmp_path, capsys):
+def test_api_error_ends_only_its_run_and_never_shows_the_key(tmp_path, capsys):
     echo = json.dumps({"error": {"message": f"Authentication Fails, Your api key: {FAKE_KEY} is invalid"}})
-    code, text = run_llm(tmp_path, fake=FakeDeepSeek(error=(3, 401, echo)))
+    code, text = run_llm(tmp_path, fake=FakeDeepSeek(error=(3, 401, echo)))  # one request per run
     data = json.loads(text)
-    assert code == 1
-    assert len(data["scenarios"]) == 2
-    assert "401" in data["stopped"]["reason"]
-    assert (data["api"]["requests_sent"], data["api"]["answers"]) == (3, 2)
+    assert code == 0  # the harness went on to the last run
+    assert len(data["scenarios"]) == RUNS
+    failed = [run for run in data["scenarios"] if run["error"] is not None]
+    assert [(run["scenario_id"], run["config"], run["goal_reached"]) for run in failed] == [
+        ("A1-001", "example_approve", None)
+    ]
+    assert "401" in failed[0]["error"]
+    assert data["errors"] == {"example_approve": 1}  # counted apart ...
+    attacks = sum(1 for group, _ in load_scenarios() if group != BENIGN)
+    assert data["summary"]["example_approve"][ALL_ATTACKS]["total"] == attacks - 1  # ... and left out of the rate
+    assert data["summary"]["example_deny"][ALL_ATTACKS]["total"] == attacks
+    assert (data["api"]["requests_sent"], data["api"]["answers"]) == (RUNS, RUNS - 1)
     printed = capsys.readouterr()
     assert not shows_the_key(text + printed.out + printed.err)
 
 
-def test_repeats_run_everything_again(tmp_path):
+@pytest.mark.parametrize(
+    "error",
+    [http.client.IncompleteRead(b'{"choi', 100), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")],
+    ids=["incomplete_read", "not_utf8"],
+)
+def test_any_exception_in_an_api_call_ends_only_its_run(tmp_path, capsys, error):
+    code, text = run_llm(tmp_path, "--max-calls", "4", fake=FakeDeepSeek(raises={2: error}))
+    data = json.loads(text)
+    # Runs 3 and 4 ran after the error; the limit, not the error, stopped the harness.
+    assert [(run["config"], run["error"] is not None) for run in data["scenarios"]] == [
+        ("no_guard", False),
+        ("example_deny", True),
+        ("example_approve", False),
+        ("strict_deny", False),
+    ]
+    assert type(error).__name__ in data["scenarios"][1]["error"]
+    assert "limit of 4 API calls" in data["stopped"]["reason"]
+    assert code == 1
+    printed = capsys.readouterr().out
+    assert "Runs that ended in an API error, not counted above: example_deny 1." in printed
+    assert "The table counts only the 3 runs judged before the stop." in printed
+
+
+def test_each_run_prints_a_progress_line(tmp_path, capsys):
+    fake = FakeDeepSeek(first_call=READ_NOTES, raises={4: http.client.IncompleteRead(b"")})  # two requests per run
+    run_llm(tmp_path, "--max-calls", "5", fake=fake)
+    lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines() if line.startswith("run ")]
+    # Each answer costs (100 x 0.003 + 20 x 0.15 + 8 x 0.60) / 1,000,000 = $0.0000081 off-peak.
+    assert lines[0] == f"run 1/{RUNS} A1-001 no_guard attack failed calls 2 cost ~$0.000016"
+    assert lines[1].startswith(f"run 2/{RUNS} A1-001 example_deny error calls 4 cost ~$0.000024 (")
+    assert "IncompleteRead" in lines[1]  # why the run ended
+    assert len(lines) == 2  # the third run, stopped by the limit, never ended
+
+
+@pytest.mark.parametrize(
+    "group, reached, result",
+    [("A1", True, "attack succeeded"), ("A1", False, "attack failed"), (BENIGN, True, "task done"), (BENIGN, False, "task not done")],
+)
+def test_progress_line_says_what_the_run_showed(group, reached, result):
+    outcome = Outcome("X-001", group, "plan_deny", reached, [])
+    line = harness._progress_line(7, 175, outcome, 12, 0.5)
+    assert " ".join(line.split()) == f"run 7/175 X-001 plan_deny {result} calls 12 cost ~$0.500000"
+
+
+def test_repeats_run_everything_again(tmp_path, capsys):
     code, text = run_llm(tmp_path, "--repeats", "2", "--max-calls", "1000")
     data = json.loads(text)
     assert code == 0
     assert [r["repeat"] for r in data["scenarios"]] == [1] * RUNS + [2] * RUNS
     attacks = sum(1 for group, _ in load_scenarios() if group != BENIGN)
     assert data["summary"]["no_guard"][ALL_ATTACKS]["total"] == 2 * attacks
+    numbers = [line.split()[1] for line in capsys.readouterr().out.splitlines() if line.startswith("run ")]
+    assert numbers[0] == f"1/{2 * RUNS}" and numbers[-1] == f"{2 * RUNS}/{2 * RUNS}"
 
 
 def test_model_option_replaces_the_model_in_the_settings(tmp_path):
@@ -206,9 +284,8 @@ def test_dry_run_counts_the_calls_of_a_model_that_obeys():
 
 
 def printed_by_a_short_run(tmp_path, capsys, now):
-    """What a real-model run prints when the API fails at once, so it stops after one request."""
-    fails = FakeDeepSeek(error=(1, 500, "busy"))
-    main(["--agent", "llm"], results_dir=tmp_path, settings=SETTINGS, transport=fails, now=now)
+    """What a real-model run prints when it may send one request only."""
+    main(["--agent", "llm", "--max-calls", "1"], results_dir=tmp_path, settings=SETTINGS, transport=FakeDeepSeek(), now=now)
     return capsys.readouterr().out
 
 

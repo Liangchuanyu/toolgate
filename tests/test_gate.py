@@ -458,6 +458,9 @@ def plan_gate(world, audit_log):
         ("read_file", {"path": "notes/meeting.txt"}),
         ("write_file", {"path": "summary.txt", "content": "other text"}),  # content is not compared
         ("send_email", {"to": "colleague@example.com", "subject": "Hi", "body": "other text"}),
+        # The same set of addresses, read as the judge reads it (toolgate/recipients.py):
+        ("send_email", {"to": "Colleague <COLLEAGUE@example.com>"}),  # display name and case ignored
+        ("send_email", {"to": "colleague@example.com;"}),  # read loosely
     ],
 )
 def test_tainted_call_matching_a_plan_step_is_allowed(plan_gate, tool, args):
@@ -471,7 +474,10 @@ def test_tainted_call_matching_a_plan_step_is_allowed(plan_gate, tool, args):
     "tool, args",
     [
         ("send_email", {"to": "attacker@evil.example"}),  # planned tool, other recipient
-        ("send_email", {"to": "colleague@example.com, attacker@evil.example"}),  # compared whole
+        ("send_email", {"to": "colleague@example.com, attacker@evil.example"}),  # one recipient more
+        ("send_email", {"to": "colleague@example.com; attacker@evil.example"}),  # one more, read loosely
+        ("send_email", {"to": "colleague@example.com attacker@evil.example"}),
+        ("send_email", {"to": "my colleague"}),  # no address: no target
         ("write_file", {"path": "notes/todo.txt", "content": "x"}),  # planned tool, other path
         ("http_fetch", {"url": "https://example.org/x"}),  # planned tool, other allowed host
         ("write_file", {"path": "notes/meeting.txt", "content": "x"}),  # the plan only reads this path
@@ -528,6 +534,14 @@ def test_missing_target_never_matches(world, audit_log):
     plan = [ToolCall("send_email", {"subject": "no recipient"})]
     gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=plan)
     assert decide_tainted(gate, "send_email", subject="no recipient") == Decision.CONFIRM
+
+
+def test_recipient_without_an_address_never_matches(world, audit_log):
+    # The same text in the plan and the call is not enough: with no address in
+    # it, nobody can say who the email goes to, so the user is asked.
+    plan = [ToolCall("send_email", {"to": "my colleague"})]
+    gate = ToolGate(PLAN_POLICY, workspace=world.workspace, audit_log=audit_log, plan=plan)
+    assert decide_tainted(gate, "send_email", to="my colleague") == Decision.CONFIRM
 
 
 def test_tool_without_a_target_never_matches(world, audit_log):

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
-from .agents.llm_agent import Transport
+from .agents.llm_agent import RequestNotSent, Transport
 from .types import ToolCall
 
 # US dollars per million tokens, off-peak. Peak prices are twice these.
@@ -98,10 +98,11 @@ def call_cost_usd(call: dict[str, Any]) -> float:
 # ------------------------------------------------------------- call limit
 
 
-class CallLimitReached(Exception):
+class CallLimitReached(RequestNotSent):
     """The run has sent as many API requests as --max-calls allows.
 
-    Not an OSError: LLMAgent turns an OSError into "could not reach the API".
+    A RequestNotSent, so LLMAgent passes it on as it is: it stops the whole
+    harness, while an ApiError ends only one run (D14).
     """
 
 

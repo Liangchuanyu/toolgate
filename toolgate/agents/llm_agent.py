@@ -176,7 +176,16 @@ Transport = Callable[[str, dict[str, str], str], tuple[int, str]]
 
 
 class ApiError(Exception):
-    """The API could not be reached or answered with an error. Never holds the key."""
+    """No usable answer: the API could not be reached, the answer was cut off or
+    unreadable, or the API answered with an error. Never holds the key."""
+
+
+class RequestNotSent(Exception):
+    """A transport chose not to send a request, e.g. the call limit (D14).
+
+    Not a failure of the API, so LLMAgent passes it on as it is instead of
+    turning it into ApiError: the caller decides what happens next.
+    """
 
 
 def send_with_urllib(url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
@@ -281,9 +290,14 @@ class LLMAgent:
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key.reveal()}"}
         try:
             status, text = self._transport(url, headers, json.dumps(body))
+        except RequestNotSent:
+            raise  # never sent (the call limit): not an API failure
+        # "from None" drops the original error, which could carry request details.
         except OSError as exc:  # no answer at all: no network, connection refused, timed out
-            # "from None" drops the original error, which could carry request details.
             raise ApiError(f"could not reach the API: {_without_key(str(exc), key)}") from None
+        except Exception as exc:  # anything else, e.g. an answer cut off or not UTF-8 (D14)
+            problem = _without_key(f"{type(exc).__name__}: {exc}", key)
+            raise ApiError(f"no usable answer from the API: {problem}") from None
         if status != 200:
             raise ApiError(f"the API answered {status}: {_api_message(status, text, key)}")
         try:

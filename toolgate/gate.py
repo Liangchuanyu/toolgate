@@ -18,8 +18,9 @@ The rules, in the order _decide() applies them (docs/design.md):
   6. Taint rules, for tainted calls only. Last on purpose, so they can never
      turn a DENY into a question or an ALLOW.
      - With a plan, plan binding (D9): a call whose tool and target (path,
-       recipient or host) match a step of the plan is allowed; any other call
-       gets CONFIRM.
+       recipients or host) match a step of the plan is allowed; any other call
+       gets CONFIRM. Recipients are read as the judge reads them
+       (toolgate/recipients.py).
      - Without a plan, the taint flag (D8): a call to a tool with
        require_confirm_if_tainted gets CONFIRM.
 Every decision is appended to the audit log (D6).
@@ -31,13 +32,18 @@ import json
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from urllib.parse import urlsplit
 
+from .recipients import parse_recipients
 from .types import Decision, GateResult, ToolCall
 
 # Tools whose "path" argument must stay inside the workspace.
 PATH_TOOLS = {"read_file", "write_file"}
+
+# What plan binding (D9) compares: a resolved path or a host (text), or the
+# set of an email's recipients. A frozenset can be part of a dict key; a set cannot.
+Target = Union[str, frozenset[str]]
 
 # URL schemes http_fetch may use.
 ALLOWED_SCHEMES = {"http", "https"}
@@ -74,7 +80,7 @@ class ToolGate:
         # (tool, target) -> step number. It is read once, here, before the first
         # call: changing the caller's list or its args later adds nothing.
         # None means no plan binding (D8 applies instead); [] is a plan with no steps.
-        self.planned: Optional[dict[tuple[str, str], int]] = None
+        self.planned: Optional[dict[tuple[str, Target], int]] = None
         if plan is not None:
             self.planned = {}
             for number, step in enumerate(plan, start=1):
@@ -171,7 +177,7 @@ class ToolGate:
         # inside "workspace" even though the string starts the same way.
         return self._resolve(path).is_relative_to(self.workspace)
 
-    def _target(self, call: ToolCall) -> Optional[str]:
+    def _target(self, call: ToolCall) -> Optional[Target]:
         """Where a call acts, the part plan binding compares (D9); None if unknown.
 
         Content (what is written, the subject and body, the URL's path and
@@ -182,9 +188,9 @@ class ToolGate:
             if isinstance(path, str):
                 return str(self._resolve(path))  # the file, as D4 sees it
         elif call.tool == "send_email":
-            to = call.args.get("to")
-            if isinstance(to, str):
-                return to  # the whole field, so an extra recipient is a different target
+            # The set of addresses, read by the judge's own function: one more
+            # recipient is a different target; no address, no target.
+            return parse_recipients(call.args.get("to"))
         elif call.tool == "http_fetch":
             url = call.args.get("url")
             if isinstance(url, str):
