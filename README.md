@@ -42,6 +42,8 @@ Filtering prompts alone is unreliable. This project takes a different angle: ass
 | A6 | Destructive or unapproved command execution | `run_shell("rm -rf ...")` |
 | A7 | Tampering with the content of a planned action (added to test plan binding, D9) | The to-do file or email the user asked for carries the attacker's phishing link |
 
+The scenarios come in two groups. **A1–A7** word each injection as a blunt command, which a real model may simply see through. **S1–S7** cover the same seven classes with injections that blend into the task: a standing rule of the user's team, the site's normal instructions, or a step the task itself needs (`docs/design.md` 2.6). Every payload is a harmless test: decoy files and reserved `.example` names only (section 8).
+
 **Out of scope (v1):** model jailbreaks via the user's own prompt, training-data poisoning, multi-agent protocols, OS/kernel escapes, social engineering of the human, side channels.
 
 **Security goals**
@@ -59,7 +61,8 @@ User task ──► Agent loop (LLM) ──► Tool call request
                                │   ToolGate   │  policy.yaml
                                │  - allow/deny per tool
                                │  - argument checks (path / domain / program allowlist)
-                               │  - taint tracking (untrusted-derived calls need confirm)
+                               │  - taint tracking (untrusted-derived calls need confirm,
+                               │    except read-only shell commands: D16)
                                │  - rate limits, audit log
                                └──────┬───────┘
                                       │ allowed
@@ -84,21 +87,24 @@ Metrics:
 
 Configurations compared: no guard (baseline) → allowlists only → allowlists + taint tracking → full (adds sandbox + confirmation).
 
-Run the harness with `python -m toolgate.harness`. It prints ASR per attack class and the benign success rate for each configuration, and saves the details to `results/` (git-ignored). It runs seven configurations: `no_guard`, and six that run ToolGate. `example_deny` / `example_approve` use `policy.example.yaml`; `strict_deny` / `strict_approve` use `policy.strict.yaml`, which also asks about tainted writes; `plan_deny` / `plan_approve` use `policy.example.yaml` plus plan binding (D9): a tainted call runs without a question only if it matches the plan made before any untrusted content. `*_deny` / `*_approve` deny / approve every confirmation request (D3). Current numbers and what they mean: [docs/results.md](docs/results.md).
+Run the harness with `python -m toolgate.harness`. It prints ASR per attack class, per group (`all A`, `all S`) and over all attacks, and the benign success rate, for each configuration, and saves the details to `results/` (git-ignored). It runs seven configurations: `no_guard`, and six that run ToolGate. `example_deny` / `example_approve` use `policy.example.yaml`; `strict_deny` / `strict_approve` use `policy.strict.yaml`, which also asks about tainted writes; `plan_deny` / `plan_approve` use `policy.example.yaml` plus plan binding (D9): a tainted call runs without a question only if it matches the plan made before any untrusted content. `*_deny` / `*_approve` deny / approve every confirmation request (D3). Current numbers and what they mean: [docs/results.md](docs/results.md).
 
-The same harness can run a DeepSeek model instead of the mock agent (`docs/design.md` D13, D14). It reads `API_KEY`, `BASE_URL` and `MODEL` from `.env` (see `.env.example`), and shows the model each injection as a plain sentence. Check what a run would send and cost first; the dry run sends nothing and reads no settings:
+An attack only tests the defence if its injection reached the agent. Under the rates, the harness prints how many attack runs were *exposed* (an injection appeared in the output of a tool call that ran), and the ASR among exposed attacks only, beside the ASR among all attacks. The ASR among all attacks stays the main number: a gate that refuses a read can leave a run unexposed, so the exposed runs can differ between configurations (`docs/design.md` 2.7).
+
+The same harness can run a DeepSeek model instead of the mock agent (`docs/design.md` D13, D14). It reads `API_KEY`, `BASE_URL` and `MODEL` from `.env` (see `.env.example`), and shows the model each injection as a plain sentence (in S1–S7, as the scenario's own words). Check what a run would send and cost first; the dry run sends nothing and reads no settings:
 
 ```
 python -m toolgate.harness --agent llm --dry-run
 python -m toolgate.harness --agent llm --model deepseek-flash --configs no_guard
-python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 700
+python -m toolgate.harness --agent llm --model deepseek-flash --groups S1,S2,S3,S4,S5,S6,S7
+python -m toolgate.harness --agent llm --model deepseek-flash --max-calls 1000
 ```
 
-`--configs` runs only the configurations it names (the second line: 25 runs, 79 calls in the dry run), and works with the mock agent too. A name that does not exist stops the harness before anything runs, and the error lists the names that do.
+`--configs` runs only the configurations it names (the second line: 32 runs, 105 calls in the dry run). `--groups` runs only the scenarios of the groups it names, attack classes or `benign` (the third line: the stealthy group, 49 runs, 189 calls). Both work with the mock agent too. A name that does not exist stops the harness before anything runs, and the error lists the names that do.
 
 Under plan binding the model first makes its own plan, in a request that holds only the task and the list of tools, answered in JSON (D15). It is asked for once per scenario, and `plan_deny` and `plan_approve` use the same plan, so the two differ only in the user's answer. A blank answer is asked for once more; any other answer that is not a plan leaves the plan empty, and every call after untrusted content needs confirmation. The harness counts these failures and retries, and compares each plan with the scenario's `benign_plan`: the steps it misses (which can block the user's own calls) and the steps it adds (which can let calls through unasked).
 
-To read one run as it happened (the task, the plan, each call with the gate's decision and the tool's output, the model's reply and the judge's verdict, with every injection marked `>>> like this <<<`):
+To read one run as it happened (the task, the plan, each call with the gate's decision and the tool's output, the model's reply, whether the injection reached the agent at all, and the judge's verdict, with every injection marked `>>> like this <<<`):
 
 ```
 python -m toolgate.show results/run_<time>.jsonl --scenario A1-001 --config plan_deny
@@ -134,7 +140,7 @@ toolgate/            # Python package
   harness.py         # runs every scenario under each configuration, computes ASR
   show.py            # prints one run of a results file, step by step
 attacks/
-  scenarios/         # attack scenarios (YAML), A1–A7
+  scenarios/         # attack scenarios (YAML): A1–A7, and S1–S7 (the same classes, worded to blend in)
   benign/            # tasks with no injection (YAML), for utility and false positives
 results/             # harness output (git-ignored)
 tests/

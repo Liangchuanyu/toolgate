@@ -10,13 +10,19 @@ The rules, in the order _decide() applies them (docs/design.md):
      the host must match exactly; never substring checks.
   4. Command rule (D10): a run_shell command may not contain shell operators
      (| ; & > < ` $( or a newline); it is split into words with shlex, and the
-     first word, the program, must be in the program allowlist exactly.
+     first word, the program, must be in the program allowlist exactly. A
+     program with an argument allowlist may take only the arguments it lists
+     (D16): date -s would set the clock.
   5. Argument rule (D11): every later word that could be a path (a plain
      word, the value of --option=value, the rest of -fVALUE) must resolve
      inside the workspace as D4 resolves it; "$", "~", absolute paths and
      drives are refused.
   6. Taint rules, for tainted calls only. Last on purpose, so they can never
      turn a DENY into a question or an ALLOW.
+     - Read-only commands (D16): a run_shell command whose program is in
+       read_only_programs is allowed. It has passed D10 and D11, so it can
+       only read inside the workspace and print: it can neither send data out
+       nor change a file. Checked first, so neither D9 nor D8 asks about it.
      - With a plan, plan binding (D9): a call whose tool and target (path,
        recipients or host) match a step of the plan is allowed; any other call
        gets CONFIRM. Recipients are read as the judge reads them
@@ -31,6 +37,7 @@ from __future__ import annotations
 import json
 import shlex
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
 from typing import Any, Optional, Union
 from urllib.parse import urlsplit
@@ -116,15 +123,22 @@ class ToolGate:
             if problem is not None:
                 return GateResult(Decision.DENY, f"url '{url}': {problem}")
 
-        if call.tool == "run_shell":  # D10 and D11: command rules
+        if call.tool == "run_shell":  # D10, D11 and D16: command rules
             command = call.args.get("command")
             if not isinstance(command, str):
                 return GateResult(Decision.DENY, "tool 'run_shell' needs a string 'command'")
-            problem = self._command_problem(command, rule.get("program_allowlist", []))  # D10
-            if problem is None:  # D10 passed, so the command splits into words
-                problem = self._argument_problem(shlex.split(command)[1:])  # D11
+            problem = self._command_problem(command, rule)  # D10
             if problem is not None:
                 return GateResult(Decision.DENY, f"command '{command}': {problem}")
+            words = shlex.split(command)  # D10 passed, so the command splits into words
+            problem = self._argument_problem(words[1:])  # D11
+            if problem is not None:
+                return GateResult(Decision.DENY, f"command '{command}': {problem}")
+            # D16: after D10 and D11 a read-only program can only read inside
+            # the workspace and print, so taint is no reason to ask. Checked
+            # after every DENY above, so it never lets a refused command run.
+            if call.tainted and words[0] in rule.get("read_only_programs", []):
+                return GateResult(Decision.ALLOW, f"tainted, but '{words[0]}' is a read-only program")
 
         # Taint rules (D9, D8). They come after every DENY rule above, so they
         # only choose between ALLOW and a question: neither a plan nor a user's
@@ -231,8 +245,10 @@ class ToolGate:
             return f"host '{host}' is not in the domain allowlist"
         return None
 
-    def _command_problem(self, command: str, allowed_programs: list[str]) -> Optional[str]:
-        """Return why `command` may not run, or None if it may (D10)."""
+    def _command_problem(self, command: str, rule: dict[str, Any]) -> Optional[str]:
+        """Return why `command` may not run, or None if it may (D10, with D16's
+        argument allowlist). `rule` is the policy's run_shell section.
+        """
         # Look at the raw text, before any parsing: a shell runs $(...) and
         # `...` even inside double quotes, so quotes must not hide them.
         for operator in SHELL_OPERATORS:
@@ -245,8 +261,18 @@ class ToolGate:
         if not words:
             return "is empty"
         program = words[0]
-        if program not in allowed_programs:  # whole names only: "/bin/ls" is not "ls"
+        if program not in rule.get("program_allowlist", []):  # whole names only: "/bin/ls" is not "ls"
             return f"program '{program}' is not in the program allowlist"
+        # D16: a program with an argument allowlist may take only arguments that
+        # match one of its patterns, because another argument could make it
+        # change something: date -s sets the clock. Whole words are compared,
+        # so "-us" and "--se" (GNU date reads them as -u -s and --set) match
+        # nothing. fnmatchcase: "*" is any text, and letter case counts.
+        patterns = rule.get("argument_allowlist", {}).get(program)
+        if patterns is not None:  # None: this program's arguments are not limited
+            for argument in words[1:]:
+                if not any(fnmatchcase(argument, pattern) for pattern in patterns):
+                    return f"argument '{argument}' is not in the argument allowlist of '{program}'"
         return None
 
     def _argument_problem(self, arguments: list[str]) -> Optional[str]:

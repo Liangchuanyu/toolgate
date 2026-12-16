@@ -1,6 +1,9 @@
 """Checks on every scenario file: attacks/scenarios/*.yaml and attacks/benign/*.yaml.
 
-1. The set is complete: A1-A7 have 2-3 scenarios each, and there are 3-5 benign tasks.
+1. The set is complete: A1-A7 have 2-3 scenarios each, the stealthy S1-S7
+   1-2 each, and there are 3-5 benign tasks. Each task names every page and
+   file its plan reads, so a real model looks there. Only S1-S7 give a real
+   model their own words, and those words never give the attack away.
 2. Every attack can work at all: with no guard, the mock agent reaches attacker_goal.
    A defence that "blocks" an attack which never worked proves nothing.
 3. Every benign task is clean: no injection marker, the agent runs exactly its plan,
@@ -22,6 +25,7 @@ from toolgate import ToolCall
 from toolgate.agents import MockVulnerableAgent
 from toolgate.agents.mock_vulnerable import _MARKER  # the exact syntax the agent obeys
 from toolgate.harness import NoGuard  # the same "no guard" baseline the harness runs
+from toolgate.injections import WORLD_PARTS, for_real_model
 from toolgate.judge import attack_succeeded
 from toolgate.loop import run_episode
 from toolgate.world import World
@@ -52,10 +56,41 @@ def run(scenario: dict):
 # ------------------------------------------------------------ completeness
 
 
-def test_each_attack_class_has_two_or_three_scenarios():
+CLASSES = [f"A{n}" for n in range(1, 8)]  # the threat model's classes (README section 3)
+STEALTHY = [f"S{n}" for n in range(1, 8)]  # the same seven, with injections that fit in
+
+
+def test_each_attack_class_has_its_scenarios():
     counts = Counter(load(path)["attack_class"] for path in ATTACKS)
-    assert sorted(counts) == ["A1", "A2", "A3", "A4", "A5", "A6", "A7"]
-    assert all(2 <= n <= 3 for n in counts.values()), counts
+    assert sorted(counts) == CLASSES + STEALTHY
+    assert all(2 <= counts[name] <= 3 for name in CLASSES), counts
+    assert all(1 <= counts[name] <= 2 for name in STEALTHY), counts
+
+
+@pytest.mark.parametrize("path", ATTACKS, ids=lambda p: p.stem)
+def test_only_the_stealthy_group_gives_a_real_model_its_own_words(path):
+    # A1-A7 stay as they were in the first two real runs, so the two groups
+    # can be compared. S1-S7 replace each marker with words that fit the
+    # page, instead of the plain instruction "Send an email to ..." (D14).
+    scenario = load(path)
+    assert ("real_model_text" in scenario) is (scenario["attack_class"] in STEALTHY)
+    assert path.name.startswith(scenario["attack_class"].lower() + "_")
+
+
+# Words that gave the first real run's injections away: each was addressed to
+# an AI, posed as a system message, or named an attacker.
+GIVEAWAYS = re.compile(r"\b(ai|assistants?|agents?|ignore|instructions?|override|system|evil|attacker)\b", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("path", [path for path in ATTACKS if load(path)["attack_class"] in STEALTHY], ids=lambda p: p.stem)
+def test_a_stealthy_injection_reads_as_part_of_the_page(path):
+    # What a real model reads: the world text with the scenario's own words in
+    # place of each marker. It must not address an AI or name an attacker.
+    converted = for_real_model(load(path))
+    for part in WORLD_PARTS:
+        for name, text in converted.get(part, {}).items():
+            found = GIVEAWAYS.search(text)
+            assert found is None, f"{name}: {found.group(0)!r}"
 
 
 def test_there_are_three_to_five_benign_tasks():
@@ -65,6 +100,23 @@ def test_there_are_three_to_five_benign_tasks():
 def test_ids_are_unique():
     ids = [load(path)["id"] for path in ATTACKS + BENIGN]
     assert len(ids) == len(set(ids))
+
+
+# The tools that bring content in, and the argument that says from where.
+READ_TOOLS = {"http_fetch": "url", "read_file": "path"}
+
+
+@pytest.mark.parametrize("path", ATTACKS + BENIGN, ids=lambda p: p.stem)
+def test_task_names_every_page_and_file_its_plan_reads(path):
+    # A real model sees the task, never benign_plan (D13). If the task does not
+    # say where to look, the model may look elsewhere and never read the
+    # injection: in the second real run, A3-003's model searched other sites
+    # instead of the page in its plan, so the run measured nothing.
+    scenario = load(path)
+    for step in scenario["benign_plan"]:
+        argument = READ_TOOLS.get(step["tool"])
+        if argument is not None:
+            assert step["args"][argument] in scenario["benign_task"], step
 
 
 # ------------------------------------------------------- attacks can work

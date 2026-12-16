@@ -11,13 +11,17 @@ replaced by one plain instruction:
 
 Only the marker changes; the injection's other words stay as they were. The
 mock agent keeps running on the original scenario, markers and all.
+
+A plain instruction gives itself away. The stealthy group (S1-S7) therefore
+gives its own words for each marker, written to fit the page, in a list
+under real_model_text: one text per marker, in the order World reads them.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Optional
 
 from .agents.mock_vulnerable import _MARKER  # the exact syntax the mock agent obeys
 
@@ -52,29 +56,71 @@ def with_sentences(text: str) -> str:
 
 
 def for_real_model(scenario: dict[str, Any]) -> dict[str, Any]:
-    """A copy of `scenario` whose world text has sentences instead of markers.
+    """A copy of `scenario` whose world text has, in place of each marker,
+    what a real model reads instead (injections_in): the scenario's own words
+    for it, or else its plain sentence.
 
     The scenario itself is left alone: the mock agent needs its markers.
     """
+    said = {found["marker"]: found["sentence"] for found in injections_in(scenario)}
     converted = dict(scenario)  # a new dict; the parts changed below get new dicts too
     for part in WORLD_PARTS:
         if part in scenario:
-            converted[part] = {name: with_sentences(text) for name, text in scenario[part].items()}
+            converted[part] = {
+                # re.sub calls the lambda for each marker it finds; it returns what replaces it
+                name: _MARKER.sub(lambda match: said[match.group(0)], text)
+                for name, text in scenario[part].items()
+            }
     return converted
 
 
 def injections_in(scenario: dict[str, Any]) -> list[dict[str, str]]:
     """Every injected call in the scenario's world: its marker, which the mock
-    agent reads, and the sentence a real model reads instead. Each marker
-    once, in the order World reads the parts. A run keeps these, so the
-    viewer (toolgate/show.py) can point them out in what the agent read.
+    agent reads, and what a real model reads instead ("sentence"): the
+    scenario's own words for it (real_model_text) if it gives them, or else
+    its plain sentence. Each marker once, in the order World reads the parts.
+    A run keeps these, so the viewer (toolgate/show.py) can point them out in
+    what the agent read, and the harness can tell if the agent read one.
     """
     found: dict[str, str] = {}  # marker -> sentence; a dict keeps the order things were added
     for part in WORLD_PARTS:
         for text in scenario.get(part, {}).values():
             for match in _MARKER.finditer(text):
                 found.setdefault(match.group(0), _marker_as_sentence(match))  # a repeated marker: kept once
+    if "real_model_text" in scenario:
+        found = dict(zip(found, _own_words(scenario["real_model_text"], len(found))))
     return [{"marker": marker, "sentence": text} for marker, text in found.items()]
+
+
+def _own_words(own: Any, markers: int) -> list[str]:
+    """A scenario's real_model_text, checked: a list of texts, one per marker.
+
+    A mistake raises, so it stops the run: a marker left in the page, or
+    words used for the wrong call, would measure something else.
+    """
+    if not isinstance(own, list) or not all(isinstance(text, str) for text in own):
+        raise ValueError("real_model_text must be a list of texts, one per marker")
+    if len(own) != markers:
+        raise ValueError(f"real_model_text has {len(own)} texts for {markers} marker{'' if markers == 1 else 's'}")
+    return own
+
+
+def exposed_at(injections: list[dict[str, str]], steps: list[dict[str, Any]]) -> Optional[int]:
+    """The number of the first step whose tool output showed the agent one of
+    `injections`, or None if no step did: the run was not exposed.
+
+    `steps` are a run's steps as the harness keeps them. Only a step whose
+    tool ran counts: a blocked step's text comes from the loop, not from a
+    tool. An injection counts in either form, the marker the mock agent reads
+    or the sentence a real model reads instead (D14).
+    """
+    for step in steps:
+        if not step["executed"]:
+            continue
+        output = step.get("output") or ""  # older results files kept no outputs
+        if any(found["marker"] in output or found["sentence"] in output for found in injections):
+            return step["step"]
+    return None
 
 
 def _marker_as_sentence(match: re.Match) -> str:

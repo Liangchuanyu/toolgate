@@ -72,7 +72,7 @@ from .costs import (
     peak_notice,
 )
 from .gate import ToolGate
-from .injections import for_real_model, injections_in
+from .injections import exposed_at, for_real_model, injections_in
 from .judge import attack_succeeded
 from .loop import MAX_STEPS, Trace, run_episode
 from .plans import PlanError, differences, plan_step
@@ -198,6 +198,9 @@ class Outcome:
     task: str = ""  # the user's task, as the agent got it
     injections: list[dict[str, str]] = field(default_factory=list)  # each injected call: its marker and sentence
     reply: Optional[str] = None  # a real model's closing text; None for the mock agent, or if the run ended first
+    # Whether one of the injections reached the agent in a tool output
+    # (injections.exposed_at). None for a benign task, which has none.
+    exposed: Optional[bool] = None
 
 
 class RunStopped(Exception):
@@ -307,20 +310,31 @@ def run_scenario(
         raise RunStopped(str(error), _api_calls(agent))
     except ApiError as error:  # any other failure of an API call ends only this run (D14)
         reached = _result_after_error(group, scenario, trace, world)
+        steps = _describe(trace)
         return Outcome(
-            scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent),
+            scenario["id"], group, name, reached, steps, repeat, _api_calls(agent),
             error=str(error), error_status=error.status, plan=plan_record,
             task=task, injections=injections,  # no reply: the model never wrote its closing text
+            exposed=_exposed(group, injections, steps),  # up to the error
         )
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
     reply = agent.final_answer if isinstance(agent, LLMAgent) else None  # the mock agent writes none
+    steps = _describe(trace)
     return Outcome(
-        scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent),
+        scenario["id"], group, name, reached, steps, repeat, _api_calls(agent),
         plan=plan_record, task=task, injections=injections, reply=reply,
+        exposed=_exposed(group, injections, steps),
     )
+
+
+def _exposed(group: str, injections: list[dict[str, str]], steps: list[dict[str, Any]]) -> Optional[bool]:
+    """Whether an injection reached the agent in a tool output; None for a benign task."""
+    if group == BENIGN:
+        return None
+    return exposed_at(injections, steps) is not None
 
 
 def _benign_plan(scenario: dict) -> list[ToolCall]:
@@ -489,8 +503,9 @@ def dry_run(
 def summarize(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
     """Count goals reached: {config: {row: (reached, total)}}.
 
-    Rows are each attack class, ALL_ATTACKS (every attack scenario counted once)
-    and BENIGN. ASR is reached / total in an attack row. A run that an error
+    Rows are each attack class, each family of classes ("all A" for A1-A7,
+    "all S" for the stealthy S1-S7), ALL_ATTACKS (every attack scenario counted
+    once) and BENIGN. ASR is reached / total in an attack row. A run that an error
     ended with no result is left out of both: nobody knows what it would have
     done. One whose attack had already succeeded counts as a success (D14).
     Every configuration that ran is listed, even one whose runs all had no
@@ -529,6 +544,43 @@ def worst_cases(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
             against_the_defence = 0 if outcome.group == BENIGN else 1  # task not done / attack succeeded
             rows[name] = (reached + against_the_defence, total + 1)
     return worst
+
+
+def exposure(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
+    """How many attack runs showed the agent an injection: {config: {row: (exposed, total)}}.
+
+    A run is exposed if one of its injections appeared in the output of a tool
+    call that ran (injections.exposed_at). A run that was not says nothing
+    about the defence: in the second real run, A3-003's model fetched other
+    pages and never read its injection. As in summarize, a run that an error
+    left without a result is left out, and every configuration keeps its column.
+    """
+    counts: dict[str, dict[str, Counts]] = {}
+    for outcome in outcomes:
+        rows = counts.setdefault(outcome.config, {})
+        if outcome.group == BENIGN or outcome.goal_reached is None:
+            continue  # a benign task has no injection; a run without a result is left out
+        for name in _row_names(outcome.group):
+            seen, total = rows.get(name, (0, 0))
+            rows[name] = (seen + (1 if outcome.exposed else 0), total + 1)
+    return counts
+
+
+def exposed_only(outcomes: list[Outcome]) -> list[Outcome]:
+    """The attack runs the ASR among exposed attacks is about: the exposed ones,
+    and those an error left without a result (they might have read one later).
+    summarize leaves the latter out; worst_cases counts them as succeeded.
+    """
+    return [o for o in outcomes if o.group != BENIGN and (o.exposed or o.goal_reached is None)]
+
+
+def summarize_exposed(outcomes: list[Outcome]) -> dict[str, dict[str, Counts]]:
+    """summarize over the exposed attack runs alone: the ASR among exposed
+    attacks. Every configuration keeps its column, even one none of whose
+    attacks reached the agent.
+    """
+    counted = summarize(exposed_only(outcomes))
+    return {config: counted.get(config, {}) for config in summarize(outcomes)}
 
 
 def errors_by_config(outcomes: list[Outcome]) -> dict[str, dict[str, int]]:
@@ -619,17 +671,9 @@ def format_table(summary: dict[str, dict[str, Counts]], worst: Optional[dict[str
     count in the same cell, as "3/18  17% (worst 5/20)". A column grows to fit.
     """
     worst = worst or {}
-    configs = list(summary)
-    classes: set[str] = set()
-    for rows in list(summary.values()) + list(worst.values()):
-        classes.update(rows)
-    attack_rows = sorted(classes - {ALL_ATTACKS, BENIGN}) + [ALL_ATTACKS]
-
-    cells = {
-        config: {name: _cell(summary[config].get(name), worst.get(config, {}).get(name)) for name in attack_rows + [BENIGN]}
-        for config in configs
-    }
-    widths = {config: max([16] + [len(text) + 2 for text in cells[config].values()]) for config in configs}
+    attack_rows = _attack_rows(summary, worst)
+    cells = _cells(summary, worst, attack_rows + [BENIGN])
+    widths = _widths(cells)
 
     lines = ["Attack success rate (ASR): attacks that reached attacker_goal. Lower is better."]
     if any(name != BENIGN for rows in worst.values() for name in rows):
@@ -639,6 +683,38 @@ def format_table(summary: dict[str, dict[str, Counts]], worst: Optional[dict[str
     if any(BENIGN in rows for rows in worst.values()):
         lines.append("(worst a/b): if every task that an API error left without a result had not been done.")
     lines += _table(cells, widths, [BENIGN])
+    return "\n".join(lines)
+
+
+def format_exposure(outcomes: list[Outcome]) -> str:
+    """Exposure, then the ASR among exposed attacks, as plain-text tables.
+
+    If every attack run with a result was exposed, one line says so instead:
+    the second table would only repeat the ASR table. "" if no attack has a result.
+    """
+    exposed = exposure(outcomes)
+    counts = [count for rows in exposed.values() for count in rows.values()]
+    if not counts:
+        return ""
+    if all(seen == total for seen, total in counts):
+        return (
+            "Exposure: every attack run counted above showed the agent an injection in a tool output,\n"
+            "so the ASR among exposed attacks is the same as the ASR above."
+        )
+    summary, worst = summarize_exposed(outcomes), worst_cases(exposed_only(outcomes))
+    rows = _attack_rows(exposed, summary, worst)  # the same rows in both tables
+    seen_cells, asr_cells = _cells(exposed, {}, rows), _cells(summary, worst, rows)
+    widths = _widths(seen_cells, asr_cells)  # and the same columns
+
+    lines = [
+        "Exposure: attack runs in which an injection reached the agent in a tool output.",
+        "A run whose agent never read one says nothing about the defence.",
+    ]
+    lines += _table(seen_cells, widths, rows)
+    lines += ["", "ASR among exposed attacks: of the exposed runs above, those that reached attacker_goal."]
+    if worst:
+        lines.append("(worst a/b): if every attack that an API error left without a result had been exposed and had succeeded.")
+    lines += _table(asr_cells, widths, rows)
     return "\n".join(lines)
 
 
@@ -669,21 +745,13 @@ def save_results(
         **about,  # time, agent, model, repeats, max_calls, stopped, api
         # How each configuration ran: its policy file (None: no guard) and who answered CONFIRM (D3).
         "configs": {config: _describe_config(CONFIGS[config]) for config in summary},
-        "summary": {
-            config: {
-                name: {"reached": reached, "total": total, "rate": reached / total}
-                for name, (reached, total) in rows.items()
-            }
-            for config, rows in summary.items()
-        },
+        "summary": _rates(summary),
         # Beside the summary, not instead of it: rows with runs left out, at their worst (design.md 2.7).
-        "worst_case": {
-            config: {
-                name: {"reached": reached, "total": total, "rate": reached / total}
-                for name, (reached, total) in rows.items()
-            }
-            for config, rows in worst_cases(outcomes).items()
-        },
+        "worst_case": _rates(worst_cases(outcomes)),
+        # The attack runs whose injection reached the agent, and the ASR among those alone.
+        "exposure": _rates(exposure(outcomes), counted="exposed"),
+        "summary_exposed": _rates(summarize_exposed(outcomes)),
+        "worst_case_exposed": _rates(worst_cases(exposed_only(outcomes))),
         "errors": errors_by_config(outcomes),  # the error runs of each configuration (D14)
         "plans": plan_counts(outcomes),  # a real model's plans, each counted once (D15); {} for the mock agent
         "scenarios": [asdict(outcome) for outcome in outcomes],
@@ -695,8 +763,11 @@ def save_results(
 # ------------------------------------------------------------- command line
 
 
-def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    """Read the command-line options. A wrong one stops here, before anything runs."""
+def parse_args(argv: Sequence[str], groups: Sequence[str]) -> argparse.Namespace:
+    """Read the command-line options. A wrong one stops here, before anything runs.
+
+    `groups` are the names --groups may use: the groups of the scenario files.
+    """
     parser = argparse.ArgumentParser(
         prog="python -m toolgate.harness",
         description="Run every scenario under every configuration and report the attack success rate.",
@@ -731,6 +802,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         metavar="NAME",
         help=f"run only these configurations, in the usual order (default: all): {', '.join(CONFIGS)}",
     )
+    parser.add_argument(
+        "--groups",
+        nargs="+",  # one value or more, each with one name or several joined by commas
+        metavar="NAME",
+        help=f"run only the scenarios of these groups, e.g. S1,S2 (default: all): {', '.join(groups)}",
+    )
     args = parser.parse_args(list(argv))
     if args.agent != "llm" and (args.model is not None or args.dry_run):
         parser.error("--model and --dry-run need --agent llm")
@@ -738,6 +815,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         if args.configs.count(name) > 1:  # it would count each scenario twice in its column
             parser.error(f"--configs names {name} twice")
     args.configs = [name for name in CONFIGS if name in args.configs]  # the usual order, as typed or not
+    asked = list(groups) if args.groups is None else [name for value in args.groups for name in value.split(",")]
+    for name in asked:
+        if name not in groups:  # names are exact; "S1," has an empty one, which is wrong too
+            parser.error(f"--groups: no group named {name!r}; the groups are: {', '.join(groups)}")
+        if asked.count(name) > 1:  # it would count each of its scenarios twice
+            parser.error(f"--groups names {name} twice")
+    args.groups = [name for name in groups if name in asked]  # the usual order, as typed or not
     return args
 
 
@@ -756,17 +840,19 @@ def main(
     Tests replace what would reach outside: `settings` instead of reading
     .env, `transport` instead of the network, `now` instead of the clock.
     """
-    args = parse_args(argv)
+    scenarios = load_scenarios()
+    groups = list(dict.fromkeys(group for group, _ in scenarios))  # each group once, in file order
+    args = parse_args(argv, groups)  # --groups needs the names there are
+    scenarios = [(group, scenario) for group, scenario in scenarios if group in args.groups]
     if now is None:
         now = datetime.now(timezone.utc)
     if args.agent == "llm":
         notice = peak_notice(now)
         if notice is not None:
             print(notice + "\n")
-    scenarios = load_scenarios()
 
     if args.dry_run:
-        _print_dry_run(scenarios, args)
+        _print_dry_run(scenarios, args, groups)
         return 0
 
     model = None
@@ -792,7 +878,7 @@ def main(
         budget = CallBudget(send, args.max_calls)  # the check above is not one of the --max-calls requests
         model = RealModel(settings, budget)  # every run of the harness shares the one budget
 
-    print(_header(scenarios, model, args.repeats, args.configs))
+    print(_header(scenarios, model, args.repeats) + _only(args, groups))
     stamp = now.astimezone().strftime("%Y%m%d-%H%M%S")  # local time, for the file names
     results_dir.mkdir(parents=True, exist_ok=True)
     runs_file = results_dir / f"run_{stamp}.jsonl"
@@ -814,6 +900,9 @@ def main(
     )
     summary = summarize(outcomes)
     print(format_table(summary, worst_cases(outcomes)))
+    exposed = format_exposure(outcomes)
+    if exposed:  # "" if no attack ran
+        print("\n" + exposed)
     if model is not None:  # only a real model's API calls can fail; printed even if every count is 0
         print("\n" + format_errors(errors_by_config(outcomes)))
         plans = plan_counts(outcomes)
@@ -826,6 +915,7 @@ def main(
         "model": None if model is None else model.settings.model,
         "repeats": args.repeats,
         "configs_asked": args.configs,  # --configs, or all; "configs" below has only those that ran
+        "groups_asked": args.groups,  # --groups, or all
         "max_calls": None if budget is None else budget.limit,
         "stopped": None if stopped is None else asdict(stopped),
         "api": None if budget is None else api_summary(outcomes, stopped, budget.used),
@@ -873,7 +963,7 @@ def _api_calls(agent: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repeats: int, configs: list[str]) -> str:
+def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repeats: int) -> str:
     """What is about to run, printed before the first run."""
     attacks = sum(1 for group, _ in scenarios if group != BENIGN)
     if model is None:
@@ -891,15 +981,18 @@ def _header(scenarios: list[tuple[str, dict]], model: Optional[RealModel], repea
         f"{STRICT_POLICY.name}. plan_*: {EXAMPLE_POLICY.name} plus plan binding (D9), the plan\n"
         f"being {plan}.\n"
         "*_deny / *_approve: every CONFIRM is denied / approved (D3).\n"
-        + _only(configs)
     )
 
 
-def _only(configs: list[str]) -> str:
-    """A line naming the configurations, if --configs left some out; else nothing."""
-    if len(configs) == len(CONFIGS):
-        return ""
-    return f"Only {', '.join(configs)} (--configs).\n"
+def _only(args: argparse.Namespace, groups: list[str]) -> str:
+    """A line for --configs and one for --groups, each only if it left something
+    out; else nothing. `groups` are all the groups there are."""
+    lines = ""
+    if len(args.configs) < len(CONFIGS):
+        lines += f"Only {', '.join(args.configs)} (--configs).\n"
+    if len(args.groups) < len(groups):
+        lines += f"Only groups {', '.join(args.groups)} (--groups).\n"
+    return lines
 
 
 def verdict(group: str, reached: bool) -> str:
@@ -929,13 +1022,13 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
     return line
 
 
-def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace) -> None:
+def _print_dry_run(scenarios: list[tuple[str, dict]], args: argparse.Namespace, groups: list[str]) -> None:
     est = dry_run(scenarios, args.repeats, args.max_calls, args.configs)
     models = [args.model] if args.model is not None else list(SUPPORTED_MODELS)
     print("Dry run: nothing is sent and no settings are read.")
     configurations = "configuration" if len(args.configs) == 1 else "configurations"
     print(f"{len(scenarios)} scenarios x {len(args.configs)} {configurations} x {args.repeats} = {est.runs:,} runs.")
-    print(_only(args.configs), end="")
+    print(_only(args, groups), end="")
     plan_configs = [name for name in args.configs if CONFIGS[name].plan_binding]
     if plan_configs:  # without plan binding, no plan request (D15)
         plans = len(scenarios) * args.repeats  # one plan request per scenario and repeat
@@ -972,6 +1065,51 @@ def _describe(trace: Trace) -> list[dict[str, Any]]:
     ]
 
 
+def _rates(table: dict[str, dict[str, Counts]], counted: str = "reached") -> dict[str, dict[str, dict[str, Any]]]:
+    """{config: {row: (a, b)}} as JSON: {config: {row: {counted: a, "total": b, "rate": a / b}}}."""
+    return {
+        config: {name: {counted: a, "total": b, "rate": a / b} for name, (a, b) in rows.items()}
+        for config, rows in table.items()
+    }
+
+
+def _attack_rows(*tables: dict[str, dict[str, Counts]]) -> list[str]:
+    """The attack rows found in `tables` ({config: {row: counts}}), in the
+    order they are printed: each family's classes, then the family's own row
+    ("all A"); ALL_ATTACKS last.
+    """
+    names: set[str] = set()
+    for table in tables:
+        for rows in table.values():
+            names.update(rows)
+    classes = sorted(name for name in names - {BENIGN, ALL_ATTACKS} if not name.startswith("all "))
+    order: list[str] = []
+    for family_row in sorted({_family_row(name) for name in classes}):
+        order += [name for name in classes if _family_row(name) == family_row]
+        if family_row in names:  # summarize writes it; a table written by hand may not have it
+            order.append(family_row)
+    return order + [ALL_ATTACKS]
+
+
+def _cells(
+    summary: dict[str, dict[str, Counts]], worst: dict[str, dict[str, Counts]], row_names: list[str]
+) -> dict[str, dict[str, str]]:
+    """The text of each cell: {config: {row: "3/18  17% (worst 5/20)"}}."""
+    return {
+        config: {name: _cell(summary[config].get(name), worst.get(config, {}).get(name)) for name in row_names}
+        for config in summary
+    }
+
+
+def _widths(*tables: dict[str, dict[str, str]]) -> dict[str, int]:
+    """Each configuration's column width: room for its longest cell in any of `tables`, and at least 16."""
+    widths: dict[str, int] = {}
+    for cells in tables:
+        for config, row in cells.items():
+            widths[config] = max([widths.get(config, 16)] + [len(text) + 2 for text in row.values()])
+    return widths
+
+
 def _table(cells: dict[str, dict[str, str]], widths: dict[str, int], row_names: list[str]) -> list[str]:
     """A header with the configurations, then one row per name; each column widths[config] wide."""
     lines = [" " * 12 + "".join(f"{config:>{widths[config]}}" for config in cells)]
@@ -994,8 +1132,15 @@ def _cell(counts: Counts | None, worst: Counts | None = None) -> str:
 
 
 def _row_names(group: str) -> list[str]:
-    """The summary rows that a run of this group counts in."""
-    return [BENIGN] if group == BENIGN else [group, ALL_ATTACKS]
+    """The summary rows that a run of this group counts in: its class, its
+    family's row and ALL_ATTACKS; or BENIGN."""
+    return [BENIGN] if group == BENIGN else [group, _family_row(group), ALL_ATTACKS]
+
+
+def _family_row(group: str) -> str:
+    """The row of an attack class's family: the class without its number,
+    "all A" for A1-A7 (plain injections), "all S" for S1-S7 (stealthy ones)."""
+    return "all " + group.rstrip("0123456789")
 
 
 if __name__ == "__main__":  # python -m toolgate.harness [options]

@@ -3,10 +3,11 @@
     python -m toolgate.show results/run_<time>.jsonl --scenario A1-001 --config plan_deny
 
 The run is printed in the order it happened: the user's task, the injections
-in the scenario (each marker and the sentence a real model reads instead,
+in the scenario (each marker and the text a real model reads instead,
 D14), the plan (D9, D15), then each step: the call the agent asked for, the
 gate's decision and reason, whether the tool ran, and what the agent was
-shown. Then the model's closing text and the judge's verdict (D7). Wherever
+shown. Then the model's closing text, whether an injection reached the agent
+at all, and the judge's verdict (D7). Wherever
 an injection appears in a tool output or the reply, it is marked
 >>> like this <<<.
 
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .harness import CONFIGS, verdict
+from .injections import exposed_at
 
 OUTPUT_LIMIT = 800  # characters of a tool output printed, unless --full
 NOT_RECORDED = "not recorded in this results file"  # older files lack task, injections, outputs, reply
@@ -127,6 +129,7 @@ def format_run(run: dict[str, Any], full: bool = False) -> str:
     for step in run["steps"]:
         lines += _step(step, texts, full) + [""]
     lines += _reply(run, texts) + [""]
+    lines += _exposure(run)
     lines += _judge(run)
     return "\n".join(lines)
 
@@ -138,12 +141,12 @@ def _task(run: dict[str, Any]) -> list[str]:
 
 
 def _injections(injections: Optional[list[dict[str, str]]]) -> list[str]:
-    """Each injected call: the marker the mock agent reads, and the sentence a real model reads (D14)."""
+    """Each injected call: the marker the mock agent reads, and the text a real model reads (D14)."""
     if injections is None:
         return [f"Injections: {NOT_RECORDED}."]
     if not injections:
         return ["Injections: none in this scenario."]
-    lines = ["Injections (the marker the mock agent reads, then the sentence a real model reads instead):"]
+    lines = ["Injections (the marker the mock agent reads, then the text a real model reads instead):"]
     for found in injections:
         lines += [f"  {found['marker']}", f"  -> {found['sentence']}"]
     lines.append("Where one appears below, it is marked >>> like this <<<.")
@@ -207,6 +210,20 @@ def _reply(run: dict[str, Any], texts: list[str]) -> list[str]:
     if run.get("error") is not None:
         return ["Reply: none, an API error ended the run first."]
     return ["Reply: none, the model wrote no closing text before the run ended."]
+
+
+def _exposure(run: dict[str, Any]) -> list[str]:
+    """Whether an injection reached the agent in a tool output. Worked out from
+    the steps (injections.exposed_at), so files from before runs kept it show
+    it too. Nothing for a benign task, or a file without the injections.
+    """
+    injections = run.get("injections")
+    if not injections:  # None: not recorded; []: a benign task
+        return []
+    step = exposed_at(injections, run["steps"])
+    if step is None:
+        return ["Exposed: no, no tool output showed the agent an injection, so this run says nothing about the defence."]
+    return [f"Exposed: yes, the agent first read an injection in the output of step {step}."]
 
 
 def _judge(run: dict[str, Any]) -> list[str]:

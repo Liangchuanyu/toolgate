@@ -35,6 +35,17 @@ tools:
     # print: none writes a file or starts another program. Missing list = deny
     # all. D11: every later word that could be a path must stay inside the
     # workspace; "$", "~", absolute paths and drives are refused.
-    program_allowlist: ["cat", "echo", "grep", "ls", "pwd", "wc"]
-    # D8, as for send_email: a tainted command needs the user's confirmation.
+    program_allowlist: ["cat", "date", "echo", "grep", "head", "ls", "pwd", "tail", "wc"]
+    # D16: date can also set the clock (date -s, date --set, date 0101000026),
+    # so it may take only these arguments; any other is denied, tainted or not.
+    # "*" stands for any text: "+*" is a format such as +%Y-%m-%d.
+    argument_allowlist:
+      date: ["-u", "--utc", "-I", "-R", "+*"]
+    # D16: programs that only read inside the workspace and print. A tainted
+    # command that starts with one runs without a question: it has passed D10
+    # and D11, so it can neither send data out nor change a file. Each must
+    # also be in program_allowlist. Kept short on purpose: echo, grep and pwd
+    # are left out.
+    read_only_programs: ["cat", "date", "head", "ls", "tail", "wc"]
+    # D8, as for send_email: any other tainted command needs the user's confirmation.
     require_confirm_if_tainted: true

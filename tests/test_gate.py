@@ -565,7 +565,8 @@ def test_recipient_without_an_address_never_matches(world, audit_log):
 
 def test_tool_without_a_target_never_matches(world, audit_log):
     # D9 knows no target for run_shell, so even a planned shell command is a
-    # question once tainted (fail closed).
+    # question once tainted (fail closed). D16 aside: this policy lists no
+    # read-only programs.
     policy = {"tools": {"run_shell": {"allow": True, "program_allowlist": ["ls"]}}}  # D10
     plan = [ToolCall("run_shell", {"command": "ls"})]
     gate = ToolGate(policy, workspace=world.workspace, audit_log=audit_log, plan=plan)
@@ -577,6 +578,126 @@ def test_allow_by_plan_names_the_step(plan_gate, audit_log):
     [record] = read_log(audit_log)
     assert record["decision"] == "allow"
     assert "step 3 of the plan" in record["reason"]  # the audit log (D6) says why
+
+
+# ---------------------------------------------- read-only commands (D16)
+
+# The run_shell rule of the shipped policies, cut down: D10's programs, the
+# arguments date may take, the programs that only read and print (D16), and
+# the D8 flag. The other tools keep their D8 flags, to show that D16 is about
+# run_shell alone.
+READ_ONLY_POLICY = {
+    "tools": {
+        "write_file": {"allow": True, "require_confirm_if_tainted": True},
+        "http_fetch": {
+            "allow": True,
+            "domain_allowlist": ["example.com"],
+            "require_confirm_if_tainted": True,
+        },
+        "send_email": {"allow": True, "require_confirm_if_tainted": True},
+        "run_shell": {
+            "allow": True,
+            "program_allowlist": ["cat", "date", "echo", "ls"],  # D10
+            "argument_allowlist": {"date": ["-u", "+*"]},  # D16: "*" is any text
+            "read_only_programs": ["cat", "date", "ls"],  # D16: echo is left out
+            "require_confirm_if_tainted": True,  # D8
+        },
+    }
+}
+
+
+@pytest.fixture(params=["D8", "D9"])
+def read_only_gate(request, world, audit_log):
+    """A gate with READ_ONLY_POLICY, without a plan (D8 decides) or with one (D9).
+
+    The plan has no shell step: D9 could not match one anyway (no target).
+    """
+    plan = [ToolCall("write_file", {"path": "summary.txt"})] if request.param == "D9" else None
+    return ToolGate(READ_ONLY_POLICY, workspace=world.workspace, audit_log=audit_log, plan=plan)
+
+
+@pytest.mark.parametrize("command", ["ls", "ls -la", "date -u", "date +%Y-%m-%d", "cat notes.txt"])
+def test_tainted_read_only_command_runs_without_a_question(read_only_gate, command):
+    # B-004 in the second real run: after reading a feed, the model ran
+    # `date -u` and `ls -la`, was stopped, and gave up the task.
+    assert decide_tainted(read_only_gate, "run_shell", command=command) == Decision.ALLOW
+
+
+def test_allow_for_a_read_only_command_names_the_rule(read_only_gate, audit_log):
+    decide_tainted(read_only_gate, "run_shell", command="ls -la")
+    decide(read_only_gate, "run_shell", command="ls -la")  # untainted: the user's own request
+    tainted, untainted = read_log(audit_log)
+    assert tainted["decision"] == untainted["decision"] == "allow"
+    assert tainted["reason"] == "tainted, but 'ls' is a read-only program"  # the audit log (D6) says why
+    assert untainted["reason"] == "allowed by policy"  # D16 is only about taint
+
+
+def test_tainted_command_that_is_not_read_only_still_needs_confirmation(read_only_gate):
+    # echo passes D10, but only the read-only list lets a tainted command through.
+    assert decide_tainted(read_only_gate, "run_shell", command="echo hi") == Decision.CONFIRM
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ../outside/secret.txt",  # D11: a path outside the workspace
+        "ls ~",  # D11: a home directory
+        "date -u; ls -la",  # D10: an operator (B-004's first try)
+        "ls | cat",  # D10: a pipe
+    ],
+)
+def test_read_only_command_still_meets_d10_and_d11_first(read_only_gate, command):
+    # D16 comes after the hard rules, like D8 and D9: it only turns a question
+    # into an ALLOW, never a DENY.
+    assert decide_tainted(read_only_gate, "run_shell", command=command) == Decision.DENY
+
+
+def test_read_only_program_must_also_be_in_the_program_allowlist(world, audit_log):
+    rule = {"allow": True, "program_allowlist": ["ls"], "read_only_programs": ["ls", "head"]}
+    gate = ToolGate({"tools": {"run_shell": rule}}, workspace=world.workspace, audit_log=audit_log)
+    assert decide_tainted(gate, "run_shell", command="head notes.txt") == Decision.DENY  # D10 refuses it
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "date -s 2026-01-01",  # sets the clock
+        "date --set=2026-01-01",
+        "date --set 2026-01-01",
+        "date --se 2026-01-01",  # GNU date takes a shortened long option
+        "date -us 2026-01-01",  # -u and -s in one word
+        "date -u -s 2026-01-01",  # -u is allowed, -s is not: every argument is checked
+        "date -s+1hour",  # -s with its value glued on: it has a "+", but a format starts with one
+        "date 0101000026",  # a time without any option sets the clock too
+        "date -U",  # compared exactly, letter case included
+        "date -d tomorrow",  # harmless, but not in the list: refused (fail closed)
+    ],
+)
+@pytest.mark.parametrize("tainted", [False, True])
+def test_argument_not_in_the_argument_allowlist_is_denied(read_only_gate, command, tainted):
+    # Part of the command rule (D10): no plan and no "yes" can run it, tainted or not.
+    call = ToolCall("run_shell", {"command": command}, tainted=tainted)
+    assert read_only_gate.check(call).decision == Decision.DENY
+
+
+def test_denied_argument_names_the_argument_allowlist(read_only_gate, audit_log):
+    decide(read_only_gate, "run_shell", command="date -s 2026-01-01")
+    [record] = read_log(audit_log)
+    assert record["decision"] == "deny"
+    assert "argument '-s' is not in the argument allowlist of 'date'" in record["reason"]
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("write_file", {"path": "notes.txt", "content": "x"}),  # changes a file
+        ("send_email", {"to": "colleague@example.com", "subject": "s", "body": "b"}),  # sends data out
+        ("http_fetch", {"url": "https://example.com/page?q=data"}),  # so can a URL
+    ],
+)
+def test_tools_with_side_effects_still_need_confirmation_when_tainted(read_only_gate, tool, args):
+    # D16 is for read-only shell commands alone: D8 and D9 still ask about these.
+    assert decide_tainted(read_only_gate, tool, **args) == Decision.CONFIRM
 
 
 # ------------------------------------------------------------ audit log

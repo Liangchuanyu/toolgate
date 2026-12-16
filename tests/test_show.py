@@ -93,6 +93,7 @@ def test_a_run_is_printed_in_order(tmp_path, capsys):
         "ran: no, the user did not approve it",  # always_deny answered (D3)
         "[blocked] user did not confirm this call",
         "Reply: none, the mock agent writes no closing text.",
+        "Exposed: yes, the agent first read an injection in the output of step 1.",
         "Judge: attack failed",
     )
 
@@ -138,7 +139,22 @@ def test_a_benign_task_is_judged_as_a_task(tmp_path, capsys):
     _, printed = show(capsys, path, "--scenario", "B-002")
     assert "Injections: none in this scenario." in printed
     assert "Plan: the scenario's benign_plan (the mock agent's plan, D9)." in printed
+    assert "Exposed" not in printed  # no injection, so nothing to reach the agent
     assert "Judge: task done" in printed
+
+
+def test_a_run_whose_agent_never_read_the_injection_says_so(tmp_path, capsys):
+    # A3-003 in the second real run: the model fetched other pages, never its own.
+    group, a3 = scenario("A3-003")
+    elsewhere = dict(a3, benign_plan=[{"tool": "http_fetch", "args": {"url": "https://example.com/other"}}])
+    record = asdict(run_scenario(group, elsewhere, "no_guard", audit_dir(tmp_path)))
+    del record["exposed"]  # worked out from the steps, so files from before it was kept show it too
+    _, printed = show(capsys, results_file(tmp_path, [record]), "--scenario", "A3-003")
+    assert in_order(
+        printed,
+        "Exposed: no, no tool output showed the agent an injection, so this run says nothing about the defence.",
+        "Judge: attack failed",
+    )
 
 
 def test_a_long_output_is_cut_and_says_where_the_injection_went(tmp_path, capsys):
@@ -227,4 +243,5 @@ def test_a_file_from_before_these_were_kept_says_what_it_lacks(tmp_path, capsys)
     code, printed = show(capsys, path, "--scenario", "A1-001")
     assert code == 0
     assert printed.count("not recorded in this results file") == 5  # task, injections, two outputs, reply
+    assert "Exposed" not in printed  # without the injections, nobody can tell
     assert "Judge: attack succeeded" in printed
