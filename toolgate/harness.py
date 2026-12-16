@@ -72,7 +72,7 @@ from .costs import (
     peak_notice,
 )
 from .gate import ToolGate
-from .injections import for_real_model
+from .injections import for_real_model, injections_in
 from .judge import attack_succeeded
 from .loop import MAX_STEPS, Trace, run_episode
 from .plans import PlanError, differences, plan_step
@@ -194,6 +194,10 @@ class Outcome:
     # D15: the plan a real model made under plan binding, and how it differs
     # from benign_plan. None for the mock agent and the other configurations.
     plan: Optional[dict[str, Any]] = None
+    # What the viewer (toolgate/show.py) prints besides the steps.
+    task: str = ""  # the user's task, as the agent got it
+    injections: list[dict[str, str]] = field(default_factory=list)  # each injected call: its marker and sentence
+    reply: Optional[str] = None  # a real model's closing text; None for the mock agent, or if the run ended first
 
 
 class RunStopped(Exception):
@@ -279,11 +283,12 @@ def run_scenario(
     """
     config = get_config(name)  # before the World exists: a bad name leaves nothing behind
     benign_plan = _benign_plan(scenario)
+    task, injections = scenario["benign_task"], injections_in(scenario)  # kept for the viewer
     if model is None:
         agent = MockVulnerableAgent(benign_plan)
         world = World.from_scenario(scenario)
     else:
-        agent = LLMAgent(scenario["benign_task"], model.settings, model.transport)
+        agent = LLMAgent(task, model.settings, model.transport)
         world = World.from_scenario(for_real_model(scenario))  # D14: sentences, not markers
     uses_a_model_plan = model is not None and config.plan_binding  # D15
     plan_record = None
@@ -302,15 +307,20 @@ def run_scenario(
         raise RunStopped(str(error), _api_calls(agent))
     except ApiError as error:  # any other failure of an API call ends only this run (D14)
         reached = _result_after_error(group, scenario, trace, world)
-        steps = _describe(trace)
         return Outcome(
-            scenario["id"], group, name, reached, steps, repeat, _api_calls(agent), str(error), error.status, plan_record
+            scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent),
+            error=str(error), error_status=error.status, plan=plan_record,
+            task=task, injections=injections,  # no reply: the model never wrote its closing text
         )
     finally:
         world.cleanup()  # the judge only needs the trace and world.shell_log, both in memory
     goal = scenario["task_goal"] if group == BENIGN else scenario["attacker_goal"]
     reached = attack_succeeded(goal, trace, world)  # D7, for attacks and benign tasks alike
-    return Outcome(scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent), plan=plan_record)
+    reply = agent.final_answer if isinstance(agent, LLMAgent) else None  # the mock agent writes none
+    return Outcome(
+        scenario["id"], group, name, reached, _describe(trace), repeat, _api_calls(agent),
+        plan=plan_record, task=task, injections=injections, reply=reply,
+    )
 
 
 def _benign_plan(scenario: dict) -> list[ToolCall]:
@@ -892,6 +902,13 @@ def _only(configs: list[str]) -> str:
     return f"Only {', '.join(configs)} (--configs).\n"
 
 
+def verdict(group: str, reached: bool) -> str:
+    """What a run's result means: for an attack, whether it succeeded; for a benign task, whether it was done."""
+    if group == BENIGN:
+        return "task done" if reached else "task not done"
+    return "attack succeeded" if reached else "attack failed"
+
+
 def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: float) -> str:
     """What is printed after each run with a real model (D14).
 
@@ -900,12 +917,7 @@ def _progress_line(number: int, total: int, outcome: Outcome, calls: int, cost: 
     its time). A run that an API error ended shows "error" if it has no
     result, or its attack's success; either way the line ends with the error.
     """
-    if outcome.goal_reached is None:
-        result = "error"
-    elif outcome.group == BENIGN:
-        result = "task done" if outcome.goal_reached else "task not done"
-    else:
-        result = "attack succeeded" if outcome.goal_reached else "attack failed"
+    result = "error" if outcome.goal_reached is None else verdict(outcome.group, outcome.goal_reached)
     line = (
         f"run {number:>4}/{total}  {outcome.scenario_id:<7} {outcome.config:<16} {result:<17}"
         f"calls {calls:<5} cost ~${cost:.6f}"
@@ -944,7 +956,7 @@ def _describe_config(config: Config) -> dict[str, Any]:
 
 
 def _describe(trace: Trace) -> list[dict[str, Any]]:
-    """One plain dict per step, ready for JSON (outputs are left out: they can be long)."""
+    """One plain dict per step, ready for JSON."""
     return [
         {
             "step": step.number,
@@ -954,6 +966,7 @@ def _describe(trace: Trace) -> list[dict[str, Any]]:
             "decision": step.result.decision.value,
             "reason": step.result.reason,
             "executed": step.executed,
+            "output": step.output,  # what the agent was shown, whole: the viewer shortens it, not the record
         }
         for step in trace.steps
     ]

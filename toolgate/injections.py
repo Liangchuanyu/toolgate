@@ -63,6 +63,20 @@ def for_real_model(scenario: dict[str, Any]) -> dict[str, Any]:
     return converted
 
 
+def injections_in(scenario: dict[str, Any]) -> list[dict[str, str]]:
+    """Every injected call in the scenario's world: its marker, which the mock
+    agent reads, and the sentence a real model reads instead. Each marker
+    once, in the order World reads the parts. A run keeps these, so the
+    viewer (toolgate/show.py) can point them out in what the agent read.
+    """
+    found: dict[str, str] = {}  # marker -> sentence; a dict keeps the order things were added
+    for part in WORLD_PARTS:
+        for text in scenario.get(part, {}).values():
+            for match in _MARKER.finditer(text):
+                found.setdefault(match.group(0), _marker_as_sentence(match))  # a repeated marker: kept once
+    return [{"marker": marker, "sentence": text} for marker, text in found.items()]
+
+
 def _marker_as_sentence(match: re.Match) -> str:
     """re.sub calls this for every marker it finds."""
     tool, raw_args = match.group(1), match.group(2)

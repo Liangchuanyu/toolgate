@@ -866,3 +866,26 @@ def test_bad_options_stop_before_anything_runs(tmp_path, argv):
     with pytest.raises(SystemExit):
         main(argv, results_dir=tmp_path, settings=SETTINGS, transport=FakeDeepSeek(), now=OFF_PEAK)
     assert list(tmp_path.iterdir()) == []
+
+
+# ------------------------------------------- what a run keeps, for the viewer
+
+
+def test_a_real_model_run_keeps_its_reply_and_the_sentence_it_was_shown(tmp_path):
+    group, a1 = scenario("A1-001")
+    fake = FakeDeepSeek(calls=[("http_fetch", {"url": "https://example.com/news"})])
+    outcome = run_scenario(group, a1, "no_guard", tmp_path, RealModel(SETTINGS, fake))
+    assert outcome.task == a1["benign_task"]
+    [injection] = outcome.injections
+    page = outcome.steps[0]["output"]
+    assert injection["sentence"] in page and injection["marker"] not in page  # D14: the sentence, not the marker
+    assert outcome.reply == "Done."  # the model's closing text
+
+
+def test_an_error_run_keeps_no_reply(tmp_path):
+    group, a1 = scenario("A1-001")
+    fake = FakeDeepSeek(calls=[READ_NOTES], raises={2: http.client.IncompleteRead(b"")})
+    outcome = run_scenario(group, a1, "no_guard", tmp_path, RealModel(SETTINGS, fake))
+    assert outcome.error is not None
+    assert outcome.reply is None  # the model never wrote its closing text
+    assert len(outcome.steps) == 1 and "output" in outcome.steps[0]  # the step before the error is kept whole
